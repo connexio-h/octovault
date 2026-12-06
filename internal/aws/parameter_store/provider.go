@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octovault/octovault/internal/extsrc"
 	"github.com/octovault/octovault/internal/extsrc/jsonkey"
 	"github.com/octovault/octovault/internal/extsrc/ttlcache"
 	ovmetrics "github.com/octovault/octovault/internal/metrics"
@@ -70,9 +71,7 @@ func New(ctx context.Context, region string, cache CacheOptions, optFns ...func(
 		client: ssm.NewFromConfig(cfg),
 		cache: ttlcache.New(ttl,
 			ttlcache.WithMaxEntries[cacheEntry](cache.MaxEntries),
-			ttlcache.WithEvictHook[cacheEntry](func(n int) {
-				ovmetrics.RecordCacheEvictions("AwsParameterStore", n, true)
-			})),
+			ttlcache.WithEvictHook[cacheEntry](ovmetrics.CacheEvictHook(extsrc.ProviderAwsParameterStore))),
 	}, nil
 }
 

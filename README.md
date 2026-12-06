@@ -501,8 +501,6 @@ reset instead of continuing to poll. Status moves to `Failed` with reason `RateL
 | `octovault_github_conditional_hits_total{kind}` | counter | `304` responses — these do **not** consume rate limit |
 | `octovault_github_rate_limited_total{kind}` | counter | Requests rejected by a primary or secondary rate limit |
 | `octovault_github_credential_check_cache_total{result}` | counter | PAT verification cache `hit`/`miss` |
-| `octovault_external_cache_evictions_total{provider}` | counter | Entries evicted from an external source lookup cache because it was full (`provider`: `AwsSecretsManager`, `AwsParameterStore`) |
-| `octovault_aws_cache_evictions_total{provider}` | counter | Deprecated alias of `octovault_external_cache_evictions_total` for AWS providers; still recorded |
 
 `credential` is a short non-reversible fingerprint of the token, never the token itself.
 
@@ -510,6 +508,16 @@ A healthy deployment shows `conditional_hits_total` growing at roughly the same 
 `requests_total`, and `rate_limit_remaining` staying flat. Alert on
 `octovault_github_rate_limit_remaining` dropping toward zero, or on any increase in
 `octovault_github_rate_limited_total`.
+
+### External source cache metrics
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `octovault_external_cache_evictions_total{provider}` | counter | Entries evicted from an external source lookup cache because it was full. `provider` is `AwsSecretsManager` or `AwsParameterStore` |
+| `octovault_aws_cache_evictions_total{provider}` | counter | **Deprecated.** Same values for the AWS providers, kept for existing dashboards and alerts. Use `octovault_external_cache_evictions_total` |
+
+A steadily growing `octovault_external_cache_evictions_total` means more distinct references than
+`AWS_CACHE_MAX_ENTRIES` allows, so lookups keep missing the cache. Raise the limit.
 
 ---
 

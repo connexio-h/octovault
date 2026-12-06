@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/octovault/octovault/internal/extsrc"
 	ovmetrics "github.com/octovault/octovault/internal/metrics"
 
 	"github.com/stretchr/testify/require"
@@ -327,8 +328,8 @@ func TestProvider_CacheSizeIsConfigurableAndEvictionsAreCounted(t *testing.T) {
 
 		return m.GetCounter().GetValue()
 	}
-	external := ovmetrics.ExternalCacheEvictionsTotal.WithLabelValues("AwsParameterStore")
-	legacy := ovmetrics.AWSCacheEvictionsTotal.WithLabelValues("AwsParameterStore")
+	external := ovmetrics.ExternalCacheEvictionsTotal.WithLabelValues(extsrc.ProviderAwsParameterStore)
+	legacy := ovmetrics.AWSCacheEvictionsTotal.WithLabelValues(extsrc.ProviderAwsParameterStore)
 	beforeExternal, beforeLegacy := value(external), value(legacy)
 
 	for _, name := range []string{"/a", "/b", "/c", "/d"} {
