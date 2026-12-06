@@ -39,6 +39,9 @@ const (
 
 	// DefaultTimeout HTTP 요청 하나에 허용하는 시간.
 	DefaultTimeout = 10 * time.Second
+
+	// maxErrorBodyBytes 오류 응답에서 읽는 최대 크기. error.errorCode 와 error.message 만 본다.
+	maxErrorBodyBytes = 4 << 10
 )
 
 // secretIDPattern 경로에 그대로 넣으므로 영문자와 숫자만 받는다. 실제 ID 는 64자 hex 다.
@@ -52,7 +55,11 @@ type Meta struct {
 
 // KeySource 요청마다 쓸 인증 키. credentials.Credentials 가 구현한다.
 type KeySource interface {
-	Key() (signer.Key, error)
+	// Key 지금 쓸 키. 키를 새로 받아야 하면 ctx 가 끝날 때까지 기다린다.
+	Key(ctx context.Context) (signer.Key, error)
+
+	// Invalidate NCP 가 key 로 서명한 요청을 인증 실패로 거절했다. 다음 Key 에서 새로 받게 한다.
+	Invalidate(key signer.Key)
 }
 
 // CacheOptions 조회 결과 캐시 설정.
@@ -74,6 +81,7 @@ func WithCache(o CacheOptions) Option {
 }
 
 // WithHTTPClient HTTP 클라이언트. 기본은 DefaultTimeout 을 건 클라이언트.
+// 어떤 클라이언트를 줘도 리다이렉트는 따라가지 않는다(New 참고).
 func WithHTTPClient(c *http.Client) Option {
 	return func(p *Provider) {
 		p.http = c
@@ -118,6 +126,7 @@ func New(endpoint string, keys KeySource, opts ...Option) (*Provider, error) {
 	for _, opt := range opts {
 		opt(p)
 	}
+	p.http = withoutRedirects(p.http)
 
 	ttl := p.cacheOpts.TTL
 	if ttl <= 0 {
@@ -129,6 +138,20 @@ func New(endpoint string, keys KeySource, opts ...Option) (*Provider, error) {
 		ttlcache.WithEvictHook[map[string]string](ovmetrics.CacheEvictHook(extsrc.ProviderNcpSecretManager)))
 
 	return p, nil
+}
+
+// withoutRedirects c 를 복사해 리다이렉트를 따라가지 않게 한다. Go 의 http.Client 는 리다이렉트할 때
+// Authorization 과 Cookie 외의 헤더는 그대로 다시 보낸다. 따라가면 서명 헤더가 다른 호스트나 http 로
+// 나가고, 서명에는 호스트가 들어가지 않으므로 5분 안에 같은 경로로 재전송해 시크릿을 꺼낼 수 있다.
+// 3xx 응답은 그대로 받아 오류로 처리한다.
+func withoutRedirects(c *http.Client) *http.Client {
+
+	cp := *c
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	return &cp
 }
 
 func parseEndpoint(endpoint string) (*url.URL, error) {
@@ -183,6 +206,8 @@ func (p *Provider) GetSecret(ctx context.Context, secretID, stage string) ([]byt
 		return nil, Meta{}, err
 	}
 
+	// 빈 문자열도 값이 없는 것으로 본다. NCP 시크릿 값은 1~100 쌍의 JSON key-value 라서 빈 문자열은
+	// 정상 값일 수 없다. 받아들이면 빈 Secret 을 조용히 만들게 된다.
 	v, ok := chain[st]
 	if !ok || v == "" {
 
@@ -202,7 +227,7 @@ type valuesResponse struct {
 // fetch 응답 본문에는 평문 시크릿이 들어 있으므로, 어떤 에러 메시지에도 본문을 넣지 않는다.
 func (p *Provider) fetch(ctx context.Context, id string) (map[string]string, error) {
 
-	key, err := p.keys.Key()
+	key, err := p.keys.Key(ctx)
 	if err != nil {
 
 		return nil, fmt.Errorf("ncp sm: %w", err)
@@ -226,6 +251,19 @@ func (p *Provider) fetch(ctx context.Context, id string) (map[string]string, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// 오류 응답은 크기와 관계없이 APIError 로 분류한다. 분류에 필요한 error 필드만 보면 되므로 앞부분만 읽는다.
+	if resp.StatusCode != http.StatusOK {
+
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		apiErr := newAPIError(id, resp.StatusCode, body)
+		if apiErr.AuthenticationFailed() {
+
+			p.keys.Invalidate(key)
+		}
+
+		return nil, apiErr
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 
@@ -234,11 +272,6 @@ func (p *Provider) fetch(ctx context.Context, id string) (map[string]string, err
 	if len(body) > MaxResponseBytes {
 
 		return nil, fmt.Errorf("ncp sm: response for %q exceeds %d bytes", id, MaxResponseBytes)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-
-		return nil, newAPIError(id, resp.StatusCode, body)
 	}
 
 	var out valuesResponse
@@ -266,6 +299,10 @@ func (p *Provider) fetch(ctx context.Context, id string) (map[string]string, err
 // 최상위 키 이름 그대로 찾는다. "db.password" 같은 키도 꺼낼 수 있어야 하기 때문이다. 없으면 다른 provider
 // 와 같은 점(.) 경로 규칙으로 찾는다.
 func (p *Provider) ExtractJSONKey(value []byte, jsonKey string) ([]byte, error) {
+	if strings.TrimSpace(jsonKey) == "" {
+
+		return nil, errors.New("jsonKey required")
+	}
 
 	var flat map[string]json.RawMessage
 	if err := json.Unmarshal(value, &flat); err == nil {

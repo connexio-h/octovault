@@ -30,12 +30,21 @@ const (
 	testSecretValue = `{"test-key":"test-value"}`
 )
 
+// staticKeys Invalidate 로 받은 키를 기록한다.
 type staticKeys struct {
-	key signer.Key
-	err error
+	key         signer.Key
+	err         error
+	invalidated *[]signer.Key
 }
 
-func (s staticKeys) Key() (signer.Key, error) { return s.key, s.err }
+func (s staticKeys) Key(context.Context) (signer.Key, error) { return s.key, s.err }
+
+func (s staticKeys) Invalidate(k signer.Key) {
+	if s.invalidated != nil {
+
+		*s.invalidated = append(*s.invalidated, k)
+	}
+}
 
 type fakeNCP struct {
 	calls atomic.Int32
@@ -130,6 +139,17 @@ func TestGetSecret_Stages(t *testing.T) {
 	require.ErrorContains(t, err, "unsupported stage")
 }
 
+// 빈 문자열도 값이 없는 것으로 본다. NCP 값은 1~100 쌍의 JSON key-value 라서 빈 문자열은 정상 값이 아니고,
+// 받아들이면 빈 Secret 을 조용히 만든다.
+func TestGetSecret_EmptyStringIsNotAValue(t *testing.T) {
+
+	f := &fakeNCP{chain: map[string]any{"active": ""}}
+	p := newTestProvider(t, f)
+
+	_, _, err := p.GetSecret(context.Background(), testSecretID, "")
+	require.ErrorContains(t, err, "has no active stage value")
+}
+
 // 경로에 넣는 값이므로 영문자와 숫자가 아니면 요청을 보내지 않는다.
 func TestGetSecret_RejectsUnsafeIDsWithoutCalling(t *testing.T) {
 
@@ -156,6 +176,8 @@ func TestGetSecret_ErrorClassification(t *testing.T) {
 		{"gateway no route", 404, "300", "no such API path", false},
 		{"service not found", 404, "501001", "KMS key isolation type", false},
 		{"service permission is not reported as auth failure", 401, "501000", "View/getSecretValue", false},
+		{"gateway permission is not reported as auth failure", 401, "210", "View/getSecretValue", false},
+		{"redirect", 302, "", "redirects are not followed", false},
 		{"service forbidden", 403, "501006", "View/getSecretValue", false},
 		{"bad request", 400, "", "does not match the endpoint", false},
 		{"throttled", 429, "", "temporary", true},
@@ -309,4 +331,91 @@ func TestExtractJSONKey(t *testing.T) {
 
 	_, err := p.ExtractJSONKey([]byte(testSecretValue), "missing")
 	require.Error(t, err)
+
+	// 빈 jsonKey 는 최상위 "" 키와 매칭하지 않고 거부한다(다른 provider 와 같은 동작).
+	for _, k := range []string{"", "  "} {
+		_, err = p.ExtractJSONKey([]byte(`{"":"x","a":"b"}`), k)
+		require.ErrorContains(t, err, "jsonKey required")
+	}
+}
+
+// 게이트웨이가 키를 거절하면(인증 실패) 그 키를 버리게 하고, 권한 없음은 키를 바꿔도 같으므로 버리지 않는다.
+func TestFetch_InvalidatesKeyOnlyOnAuthenticationFailure(t *testing.T) {
+
+	cases := []struct {
+		name   string
+		status int
+		code   string
+		want   bool
+	}{
+		{"gateway auth failed", 401, "200", true},
+		{"401 without code", 401, "", true},
+		{"gateway permission denied", 401, "210", false},
+		{"service permission denied", 401, "501000", false},
+		{"service forbidden", 403, "501006", false},
+		{"not found", 404, "501001", false},
+		{"server error", 500, "", false},
+	}
+	for _, tc := range cases {
+		f := &fakeNCP{handle: func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, tc.status, map[string]any{"error": map[string]any{"errorCode": tc.code}})
+		}}
+		srv := httptest.NewTLSServer(f)
+
+		var got []signer.Key
+		key := signer.Key{AccessKey: testAK, SecretKey: testSK}
+		p, err := New(srv.URL, staticKeys{key: key, invalidated: &got}, WithHTTPClient(srv.Client()))
+		require.NoError(t, err)
+
+		_, _, err = p.GetSecret(context.Background(), testSecretID, "")
+		require.Error(t, err, tc.name)
+		if tc.want {
+
+			require.Equal(t, []signer.Key{key}, got, tc.name)
+		} else {
+
+			require.Empty(t, got, tc.name)
+		}
+		srv.Close()
+	}
+}
+
+// 리다이렉트를 따라가면 서명 헤더가 다른 호스트로 나간다. 외부에서 준 클라이언트도 따라가지 않아야 한다.
+func TestFetch_DoesNotFollowRedirects(t *testing.T) {
+
+	var leaked atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(signer.HeaderSignature) != "" {
+
+			leaked.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	f := &fakeNCP{handle: func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}}
+	p := newTestProvider(t, f)
+
+	_, _, err := p.GetSecret(context.Background(), testSecretID, "")
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	require.Equal(t, http.StatusFound, apiErr.HTTPStatus)
+	require.Zero(t, leaked.Load())
+}
+
+// 큰 오류 응답(예: 게이트웨이의 HTML 오류 페이지)도 APIError 로 분류돼야 Temporary 판단이 된다.
+func TestFetch_LargeErrorBodyIsStillAPIError(t *testing.T) {
+
+	f := &fakeNCP{handle: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(strings.Repeat("<html>", MaxResponseBytes)))
+	}}
+	p := newTestProvider(t, f)
+
+	_, _, err := p.GetSecret(context.Background(), testSecretID, "")
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	require.True(t, apiErr.Temporary())
 }

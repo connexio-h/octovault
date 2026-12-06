@@ -8,9 +8,11 @@ import (
 )
 
 // API Gateway 공통 오류 코드. 요청이 Secret Manager 서비스까지 가지 못했다는 뜻이다.
+// 인증 실패(200)와 권한 없음(210)은 둘 다 HTTP 401 로 온다.
 const (
-	gatewayAuthFailed = "200"
-	gatewayNotFound   = "300"
+	gatewayAuthFailed       = "200"
+	gatewayPermissionDenied = "210"
+	gatewayNotFound         = "300"
 )
 
 // Secret Manager 서비스 오류 코드.
@@ -52,6 +54,21 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
+// AuthenticationFailed 게이트웨이가 키나 서명을 거절했다. 키를 새로 받아야 할 수 있다. 권한 없음(210,
+// 501000, 501006)은 키를 바꿔도 같으므로 여기에 들지 않는다.
+func (e *APIError) AuthenticationFailed() bool {
+	if isPermissionCode(e.Code) {
+
+		return false
+	}
+
+	return e.Code == gatewayAuthFailed || e.HTTPStatus == http.StatusUnauthorized
+}
+
+func isPermissionCode(code string) bool {
+	return code == gatewayPermissionDenied || code == servicePermissionDenied || code == serviceForbidden
+}
+
 // Temporary 다시 시도하면 될 수 있는 오류(throttling, 서버 오류).
 func (e *APIError) Temporary() bool {
 	return e.HTTPStatus == http.StatusTooManyRequests || e.HTTPStatus >= 500
@@ -80,11 +97,11 @@ func newAPIError(id string, status int, body []byte) *APIError {
 	return e
 }
 
-// hint 서비스 오류 코드를 먼저 본다. PERMISSION_DENIED(501000)도 HTTP 401 로 오므로 상태 코드만 보면
-// 인증 실패로 잘못 안내하게 된다.
+// hint 권한 코드를 상태 코드보다 먼저 본다. 게이트웨이 210 과 서비스 501000 도 HTTP 401 로 오므로
+// 상태 코드만 보면 인증 실패로 잘못 안내하게 된다.
 func hint(status int, code string) string {
 	switch {
-	case code == servicePermissionDenied || code == serviceForbidden:
+	case isPermissionCode(code):
 		return "permission denied; the key needs View/getSecretValue, View/getSecretDetail and View/getSecretList"
 	case code == gatewayAuthFailed || status == http.StatusUnauthorized:
 		return "authentication failed; check the access key and secret key, and that the controller clock is within 5 minutes of NCP"
@@ -98,6 +115,8 @@ func hint(status int, code string) string {
 		return "bad request; a secret whose KMS key isolation type does not match the endpoint returns 400"
 	case status == http.StatusTooManyRequests || status >= 500:
 		return "temporary error; will retry on the next poll"
+	case status >= 300 && status < 400:
+		return "unexpected redirect; redirects are not followed because they would resend the signed headers"
 	}
 
 	return ""

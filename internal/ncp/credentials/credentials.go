@@ -10,12 +10,21 @@
 //     (169.254.169.254/latest/meta-data/iam/security-credentials)가 AWS EC2 IMDS 와 같아서, 기본으로 켜면
 //     EKS 노드의 AWS 키를 NCP 키로 착각해 쓸 수 있다.
 //
+// 출처는 두 종류로 다르게 다룬다.
+//
+//   - 정적 키(Env, File): 만료가 없다. 받아 둔 값으로 버티지 않는다. 키 파일이 깨지면 그 에러를 그대로
+//     돌려준다. 옛 키를 조용히 계속 쓰면 결과는 401 뿐이라 원인을 찾을 수 없다.
+//   - 임시 키(PodIdentity, ServerRole): 반드시 만료 시각이 있어야 한다. 만료 RefreshWindowMin~Max 전에
+//     한 번만(singleflight) 갱신하고, 갱신하는 동안에도 아직 유효한 키는 기다리지 않고 바로 쓴다.
+//     갱신이 실패해도 받아 둔 키가 유효한 동안은 그 키를 쓴다.
+//
 // 공식 SDK 의 DefaultCredentialsChain 은 Server Role 을 항상 시도하므로 쓰지 않는다. SDK 의 Credentials 도
-// 쓰지 않는다. 외부 패키지에서 만든 provider 는 처음 조회에 실패하면 다시 시도하지 않기 때문이다
-// (예: 시작할 때 아직 마운트되지 않은 키 파일).
+// 쓰지 않는다. 외부 패키지에서 만든 provider 는 처음 조회에 실패하면 다시 시도하지 않고, 갱신하는 동안
+// lock 을 잡고 네트워크를 호출하기 때문이다.
 package credentials
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -25,13 +34,14 @@ import (
 
 	sdkcred "github.com/NaverCloudPlatform/ncloud-sdk-go-v2/ncloud/credentials"
 	"github.com/NaverCloudPlatform/ncloud-sdk-go-v2/ncloud/metadata"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/octovault/octovault/internal/ncp/signer"
 )
 
 const (
-	// RefreshWindowMin, RefreshWindowMax 만료가 있는 키를 만료 몇 분 전에 갱신할지. 같은 키를 받는
-	// 여러 클라이언트의 갱신이 한꺼번에 몰리지 않도록 이 사이에서 무작위로 고른다(SDK 와 같은 값).
+	// RefreshWindowMin, RefreshWindowMax 임시 키를 만료 몇 분 전에 갱신할지. 같은 키를 받는 여러
+	// 클라이언트의 갱신이 한꺼번에 몰리지 않도록 이 사이에서 무작위로 고른다(SDK 와 같은 값).
 	RefreshWindowMin = 7 * time.Minute
 	RefreshWindowMax = 15 * time.Minute
 
@@ -48,6 +58,11 @@ const (
 	SourcePodIdentity Source = "PodIdentity"
 	SourceServerRole  Source = "ServerRole"
 )
+
+// expiring 만료 시각이 있는 임시 키를 주는 출처.
+func (s Source) expiring() bool {
+	return s == SourcePodIdentity || s == SourceServerRole
+}
 
 // ErrNotConfigured 어떤 출처도 설정되지 않았다.
 var ErrNotConfigured = errors.New("ncp credentials not configured")
@@ -67,6 +82,7 @@ type Config struct {
 }
 
 // New 설정에 맞는 출처 하나를 골라 Credentials 를 만든다. 아무것도 설정되지 않았으면 ErrNotConfigured.
+// 네트워크는 쓰지 않는다. 첫 키는 Key 를 처음 부를 때 받는다.
 func New(cfg Config) (*Credentials, error) {
 
 	getenv := cfg.Getenv
@@ -104,16 +120,23 @@ func New(cfg Config) (*Credentials, error) {
 	return nil, ErrNotConfigured
 }
 
-// Credentials 고른 출처에서 키를 받아 두고, 만료가 있는 키는 만료 전에 갱신한다.
-// 만료가 없는 정적 키(Env, File)는 부를 때마다 다시 읽는다. 파일이 바뀌면 바로 반영된다.
+// resetter 받아 둔 값을 버리고 다음 Retrieve 에서 다시 읽게 할 수 있는 정적 출처(FileProvider).
+type resetter interface {
+	Reset()
+}
+
+// Credentials 고른 출처의 키를 돌려준다.
 type Credentials struct {
 	source   Source
 	provider sdkcred.Provider
 	now      func() time.Time
+	group    singleflight.Group
 
-	mu        sync.Mutex
-	value     sdkcred.Value
-	refreshAt time.Time
+	// 아래는 임시 키에만 쓴다.
+	mu          sync.Mutex
+	value       sdkcred.Value
+	refreshAt   time.Time
+	invalidated bool
 }
 
 func newCredentials(source Source, p sdkcred.Provider) *Credentials {
@@ -125,17 +148,19 @@ func (c *Credentials) Source() Source {
 	return c.source
 }
 
-// Key 지금 쓸 키. 갱신에 실패해도 받아 둔 키가 아직 유효하면 그 키를 쓴다.
-func (c *Credentials) Key() (signer.Key, error) {
+// Key 지금 쓸 키. ctx 는 키를 새로 받아야 할 때 기다리는 시간에만 걸린다.
+func (c *Credentials) Key(ctx context.Context) (signer.Key, error) {
+	if !c.source.expiring() {
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := c.now()
-	if c.hasValue() && !c.needsRefresh(now) {
-
-		return c.key(), nil
+		return c.staticKey()
 	}
+
+	return c.expiringKey(ctx)
+}
+
+// staticKey 정적 키는 매번 출처에 묻는다. FileProvider 는 파일이 바뀌었을 때만 다시 읽는다.
+// 에러는 그대로 돌려준다(받아 둔 옛 키로 버티지 않는다).
+func (c *Credentials) staticKey() (signer.Key, error) {
 
 	v, err := c.provider.Retrieve()
 	if err == nil && (v.AccessKey == "" || v.SecretKey == "") {
@@ -143,19 +168,112 @@ func (c *Credentials) Key() (signer.Key, error) {
 		err = errors.New("empty access key or secret key")
 	}
 	if err != nil {
-		if c.hasValue() && !c.expired(now) {
-
-			c.refreshAt = now.Add(RetryInterval)
-			return c.key(), nil
-		}
 
 		return signer.Key{}, fmt.Errorf("ncp credentials (%s): %w", c.source, err)
 	}
 
+	return signer.Key{AccessKey: v.AccessKey, SecretKey: v.SecretKey}, nil
+}
+
+func (c *Credentials) expiringKey(ctx context.Context) (signer.Key, error) {
+
+	c.mu.Lock()
+	now := c.now()
+	usable := c.hasValue() && !c.expired(now) && !c.invalidated
+	due := !now.Before(c.refreshAt)
+	cached := c.key()
+	c.mu.Unlock()
+
+	if usable {
+		if due {
+
+			// 기다리지 않는다. 결과는 refresh 가 저장한다.
+			c.group.DoChan("refresh", c.refresh)
+		}
+
+		return cached, nil
+	}
+
+	ch := c.group.DoChan("refresh", c.refresh)
+	select {
+	case <-ctx.Done():
+		return signer.Key{}, fmt.Errorf("ncp credentials (%s): %w", c.source, ctx.Err())
+	case res := <-ch:
+		if res.Err != nil {
+
+			return signer.Key{}, res.Err
+		}
+
+		return res.Val.(signer.Key), nil
+	}
+}
+
+// refresh singleflight 로 한 번에 하나만 돈다. lock 은 결과를 저장할 때만 잡는다.
+func (c *Credentials) refresh() (any, error) {
+
+	v, err := c.provider.Retrieve()
+	now := c.now()
+	if err == nil {
+
+		err = validateExpiring(v, now)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if err != nil {
+
+		c.refreshAt = now.Add(RetryInterval)
+		if c.hasValue() && !c.expired(now) && !c.invalidated {
+
+			return c.key(), nil
+		}
+
+		return nil, fmt.Errorf("ncp credentials (%s): %w", c.source, err)
+	}
+
 	c.value = v
 	c.refreshAt = refreshTime(v.Expiration, now)
+	c.invalidated = false
 
 	return c.key(), nil
+}
+
+// validateExpiring 임시 키는 만료 시각이 있어야 한다. 없으면 만료가 없는 키로 오인해 계속 쓰거나,
+// 조회마다 다시 받게 된다.
+func validateExpiring(v sdkcred.Value, now time.Time) error {
+	switch {
+	case v.AccessKey == "" || v.SecretKey == "":
+		return errors.New("empty access key or secret key")
+	case v.Expiration.IsZero():
+		return errors.New("temporary credentials have no expiration")
+	case !v.Expiration.After(now):
+		return fmt.Errorf("temporary credentials already expired at %s", v.Expiration.Format(time.RFC3339))
+	}
+
+	return nil
+}
+
+// Invalidate NCP 가 key 로 서명한 요청을 인증 실패로 거절했을 때 부른다. 지금 받아 둔 키가 key 와 같을
+// 때만 버린다. 그 사이 다른 요청이 이미 새 키를 받아 왔다면 그 키는 건드리지 않는다.
+// 정적 파일 키는 다음 조회에서 파일을 다시 읽게 한다.
+func (c *Credentials) Invalidate(key signer.Key) {
+	if !c.source.expiring() {
+		if r, ok := c.provider.(resetter); ok {
+
+			r.Reset()
+		}
+
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.value.AccessKey == key.AccessKey && c.value.SecretKey == key.SecretKey {
+
+		c.invalidated = true
+	}
 }
 
 func (c *Credentials) hasValue() bool {
@@ -166,27 +284,13 @@ func (c *Credentials) key() signer.Key {
 	return signer.Key{AccessKey: c.value.AccessKey, SecretKey: c.value.SecretKey}
 }
 
-// needsRefresh 만료가 없는 키는 매번 다시 읽는다(로컬 조회라 비용이 작다).
-func (c *Credentials) needsRefresh(now time.Time) bool {
-	if c.value.Expiration.IsZero() {
-
-		return true
-	}
-
-	return !now.Before(c.refreshAt) || c.expired(now)
-}
-
 func (c *Credentials) expired(now time.Time) bool {
-	return !c.value.Expiration.IsZero() && !now.Before(c.value.Expiration)
+	return !now.Before(c.value.Expiration)
 }
 
 // refreshTime 만료 RefreshWindowMin~Max 전 중 무작위 시각. 남은 시간이 그보다 짧은 키를 받아도
 // 곧바로 다시 요청하지 않도록 최소 RetryInterval 뒤로 잡는다.
 func refreshTime(exp, now time.Time) time.Time {
-	if exp.IsZero() {
-
-		return time.Time{}
-	}
 
 	window := RefreshWindowMin + rand.N(RefreshWindowMax-RefreshWindowMin)
 	at := exp.Add(-window)
