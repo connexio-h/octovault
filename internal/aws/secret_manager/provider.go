@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/octovault/octovault/internal/aws/jsonkey"
-	"github.com/octovault/octovault/internal/aws/ttlcache"
+	"github.com/octovault/octovault/internal/extsrc/jsonkey"
+	"github.com/octovault/octovault/internal/extsrc/ttlcache"
 	ovmetrics "github.com/octovault/octovault/internal/metrics"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -72,7 +72,7 @@ func New(ctx context.Context, region string, cache CacheOptions, optFns ...func(
 		cache: ttlcache.New(ttl,
 			ttlcache.WithMaxEntries[cacheEntry](cache.MaxEntries),
 			ttlcache.WithEvictHook[cacheEntry](func(n int) {
-				ovmetrics.AWSCacheEvictionsTotal.WithLabelValues("AwsSecretsManager").Add(float64(n))
+				ovmetrics.RecordCacheEvictions("AwsSecretsManager", n, true)
 			})),
 	}, nil
 }

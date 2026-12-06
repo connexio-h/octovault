@@ -47,6 +47,7 @@ var (
 	}, []string{"kind"})
 
 	// AWSCacheEvictionsTotal AWS 조회 캐시가 크기 한도 때문에 밀어낸 항목 수.
+	// Deprecated: ExternalCacheEvictionsTotal 을 쓴다. 기존 대시보드·알림 호환을 위해 계속 기록한다.
 	// 계속 늘어나면 서로 다른 참조 수가 한도(AWS_CACHE_MAX_ENTRIES)를 넘었다는 뜻이다.
 	AWSCacheEvictionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "octovault_aws_cache_evictions_total",

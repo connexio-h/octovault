@@ -15,7 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	sm "github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 
-	"github.com/octovault/octovault/internal/aws/ttlcache"
+	"github.com/octovault/octovault/internal/extsrc/ttlcache"
 )
 
 // ---- 테스트용 HTTP 클라이언트 ----

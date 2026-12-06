@@ -391,7 +391,7 @@ kubectl apply -f config/crd/bases/      # CRDs
 | `AWS_REGION`             | Region override for AWS SM (empty → SDK default/IRSA)         | *(auto)*                 |
 | `AWS_SM_TTL`             | AWS SM cache TTL (Go duration)                                | `1m`                     |
 | `AWS_PS_TTL`             | AWS Parameter Store cache TTL (Go duration)                   | `1m`                     |
-| `AWS_CACHE_MAX_ENTRIES`  | Entries per AWS lookup cache (one per provider). Each distinct secret/parameter is one entry; Parameter Store counts each `withDecryption` setting separately. Raise it if `octovault_aws_cache_evictions_total` keeps growing. Capped at 100000; an invalid value is logged and the default is used. | `1024` |
+| `AWS_CACHE_MAX_ENTRIES`  | Entries per AWS lookup cache (one per provider). Each distinct secret/parameter is one entry; Parameter Store counts each `withDecryption` setting separately. Raise it if `octovault_external_cache_evictions_total` keeps growing. Capped at 100000; an invalid value is logged and the default is used. | `1024` |
 
 ---
 
@@ -501,6 +501,8 @@ reset instead of continuing to poll. Status moves to `Failed` with reason `RateL
 | `octovault_github_conditional_hits_total{kind}` | counter | `304` responses — these do **not** consume rate limit |
 | `octovault_github_rate_limited_total{kind}` | counter | Requests rejected by a primary or secondary rate limit |
 | `octovault_github_credential_check_cache_total{result}` | counter | PAT verification cache `hit`/`miss` |
+| `octovault_external_cache_evictions_total{provider}` | counter | Entries evicted from an external source lookup cache because it was full (`provider`: `AwsSecretsManager`, `AwsParameterStore`) |
+| `octovault_aws_cache_evictions_total{provider}` | counter | Deprecated alias of `octovault_external_cache_evictions_total` for AWS providers; still recorded |
 
 `credential` is a short non-reversible fingerprint of the token, never the token itself.
 

@@ -28,7 +28,7 @@ import (
 
 	awsps "github.com/octovault/octovault/internal/aws/parameter_store"
 	awssm "github.com/octovault/octovault/internal/aws/secret_manager"
-	"github.com/octovault/octovault/internal/aws/ttlcache"
+	"github.com/octovault/octovault/internal/extsrc/ttlcache"
 	"github.com/octovault/octovault/internal/github"
 
 	corev1 "k8s.io/api/core/v1"
