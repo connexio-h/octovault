@@ -74,7 +74,8 @@ controller:
     allowedEndpoints: []
     ttl: "1m"
     cacheMaxEntries: 1024    # per endpoint
-    # Pick exactly one credential source (static keys, Pod Identity, or Server Role).
+    # Pick exactly one credential source (static keys, Pod Identity, or Server Role). Flags must be true or false.
+    # While enabled, do not also set NCP_*/NCLOUD_* in extraEnv or use the volume name ncp-keys: rendering fails.
     credentials:
       # Static keys from an existing Secret, mounted as a volume (not subPath) so a key rotation is picked up
       # without a restart.

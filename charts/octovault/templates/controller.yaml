@@ -19,7 +19,7 @@ spec:
         nks.ncloud.com/pod-identity: "true"
         {{- end }}
     spec:
-      serviceAccountName: {{ default (include "octovault.fullname" .) .Values.serviceAccount.name }}
+      serviceAccountName: {{ include "octovault.serviceaccount" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

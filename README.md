@@ -453,7 +453,9 @@ kubectl -n octovault-system create secret generic octovault-ncp-keys \
   --from-literal=accessKey=<access key> --from-literal=secretKey=<secret key>
 ```
 
-The chart needs **exactly one** credential source and fails to render otherwise:
+The chart checks what the controller would reject at startup and fails to render instead: the flags must be
+`true` or `false`, the endpoint names must be known, NCP settings must not also come from `controller.extraEnv`
+(`NCP_*`, `NCLOUD_*`) or reuse the volume name `ncp-keys`, and there must be **exactly one** credential source:
 
 | Source | Chart value | Notes |
 |---|---|---|
