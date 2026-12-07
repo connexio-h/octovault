@@ -17,12 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"sort"
@@ -44,9 +46,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	"sigs.k8s.io/yaml"
-
 	"time"
+
+	"go.yaml.in/yaml/v3"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -162,33 +164,32 @@ func buildSysAnnotations(ov *octovaultv1alpha1.OctoVault, dataHash string) map[s
 // ConfigMap: spec.data[].{key.value}
 // Secret: spec.data[].{key,type,value,name}
 //
-// sigs.k8s.io/yaml 은 YAML 을 JSON 으로 바꿔 encoding/json 으로 풀기 때문에 json 태그를 본다(yaml 태그는
-// 쓰이지 않는다). 키 이름은 대소문자를 가리지 않는다. 모르는 키와 중복 키는 parseValues 가 거부한다.
+// yaml.v3 로 YAML 을 그대로 푼다(decodeValues). 키 이름은 태그와 대소문자까지 같아야 한다.
 type valuesDoc struct {
 	Metadata struct {
-		Type        string            `json:"type"`
-		Annotations map[string]string `json:"annotations"`
-		Labels      map[string]string `json:"labels"`
-	} `json:"metadata"`
+		Type        string            `yaml:"type"`
+		Annotations map[string]string `yaml:"annotations"`
+		Labels      map[string]string `yaml:"labels"`
+	} `yaml:"metadata"`
 	Spec struct {
-		Data []valuesItem `json:"data"`
-	} `json:"spec"`
+		Data []valuesItem `yaml:"data"`
+	} `yaml:"spec"`
 }
 
 // valuesItem values.yaml 의 spec.data 항목 하나.
 type valuesItem struct {
-	Key     string `json:"key"`
-	Value   string `json:"value"`   // Text일 때 사용
-	Type    string `json:"type"`    // "Text" | "AwsSecretManager" | "AwsParameterStore" | "NcpSecretManager"
-	Name    string `json:"name"`    // 외부 소스의 시크릿/파라미터 식별자(NCP 는 시크릿 이름 또는 ID)
-	JSONKey string `json:"jsonKey"` // 값이 JSON 일 때 꺼낼 키
+	Key     string `yaml:"key"`
+	Value   string `yaml:"value"`   // Text일 때 사용
+	Type    string `yaml:"type"`    // "Text" | "AwsSecretManager" | "AwsParameterStore" | "NcpSecretManager"
+	Name    string `yaml:"name"`    // 외부 소스의 시크릿/파라미터 식별자(NCP 는 시크릿 이름 또는 ID)
+	JSONKey string `yaml:"jsonKey"` // 값이 JSON 일 때 꺼낼 키
 
 	// WithDecryption AwsParameterStore 의 복호화 여부. 생략하면 true 로 본다
 	// (이전 버전은 항상 복호화했으므로 기존 values.yaml 의 동작을 바꾸지 않는다).
-	WithDecryption *bool `json:"withDecryption"`
+	WithDecryption *bool `yaml:"withDecryption"`
 
 	// Stage NcpSecretManager 의 스테이지(active | previous | pending). 생략하면 active.
-	Stage string `json:"stage"`
+	Stage string `yaml:"stage"`
 }
 
 // errTargetNotOwned 같은 이름의 ConfigMap/Secret 이 이미 있지만 이 OctoVault 가 소유하지 않은 경우.
@@ -565,12 +566,10 @@ func (r *OctoVaultReconciler) validate(valuesYAML, schemaJSON []byte) *syncFailu
 	return nil
 }
 
-// parseValues 모르는 키와 중복 키는 에러다. 그냥 버리면 오타나 지원하지 않는 필드(예: jsonKye, 없어진
-// 필드)가 조용히 무시되어, 쓴 사람이 기대한 것과 다른 값이 동기화된다.
 func parseValues(valuesYAML []byte) (valuesDoc, string, *syncFailure) {
 
-	var doc valuesDoc
-	if err := yaml.UnmarshalStrict(valuesYAML, &doc); err != nil {
+	doc, err := decodeValues(valuesYAML)
+	if err != nil {
 
 		return doc, "", &syncFailure{reason: "ParseFailed", msg: fmt.Sprintf("yaml parse failed: %v", err)}
 	}
@@ -582,6 +581,57 @@ func parseValues(valuesYAML []byte) (valuesDoc, string, *syncFailure) {
 	}
 
 	return doc, resolvedType, nil
+}
+
+// decodeValues values.yaml 을 푼다. 쓴 것과 다른 값이 조용히 동기화되지 않도록 다음은 에러다.
+//   - 모르는 키(오타, 지원하지 않는 필드)와 같은 매핑 안의 중복 키. 병합 키(<<)로 가져온 키를 다시 쓰는 것은
+//     덮어쓰기라 허용한다.
+//   - 내용이 있는 두 번째 문서(---). 첫 문서만 쓰므로 나머지가 버려진다.
+//
+// sigs.k8s.io/yaml 을 쓰지 않는 이유: YAML 1.1 로 읽어 JSON 으로 바꾸므로 따옴표 없는 n/on/yes 가 bool 이 되어
+// 문자열 필드에 "false"/"true" 로 들어가고, encoding/json 이 키 대소문자를 가리지 않아 jsonKey 와 jsonkey 가
+// 함께 있으면 하나가 조용히 버려진다.
+func decodeValues(valuesYAML []byte) (valuesDoc, error) {
+
+	var doc valuesDoc
+	dec := yaml.NewDecoder(bytes.NewReader(valuesYAML))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+
+			// 빈 파일. metadata.type 이 없으므로 parseValues 가 InvalidType 으로 알린다.
+			return doc, nil
+		}
+
+		return doc, err
+	}
+
+	for {
+		var extra yaml.Node
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+
+			return doc, nil
+		}
+		if err != nil {
+
+			return doc, err
+		}
+		if !isEmptyDocument(&extra) {
+
+			return doc, errors.New("values.yaml must contain a single YAML document; found content after ---")
+		}
+	}
+}
+
+// isEmptyDocument 끝에 붙은 --- 처럼 내용이 없는(null) 문서인지.
+func isEmptyDocument(n *yaml.Node) bool {
+	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
+
+		n = n.Content[0]
+	}
+
+	return n.Kind == 0 || (n.Kind == yaml.ScalarNode && n.Tag == "!!null")
 }
 
 // appliedOutput 대상에 적용한 결과. 상태에는 setSyncedStatus 가 한 번에 기록한다.
