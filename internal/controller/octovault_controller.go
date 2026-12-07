@@ -165,15 +165,24 @@ func buildSysAnnotations(ov *octovaultv1alpha1.OctoVault, dataHash string) map[s
 // Secret: spec.data[].{key,type,value,name}
 //
 // yaml.v3 로 YAML 을 그대로 푼다(decodeValues). 키 이름은 태그와 대소문자까지 같아야 한다.
+//
+// 중첩 타입에 이름을 붙인 것은 모르는 키 에러 메시지에 타입 이름이 나오기 때문이다(익명 구조체면 필드 정의가
+// 통째로 찍힌다).
 type valuesDoc struct {
-	Metadata struct {
-		Type        string            `yaml:"type"`
-		Annotations map[string]string `yaml:"annotations"`
-		Labels      map[string]string `yaml:"labels"`
-	} `yaml:"metadata"`
-	Spec struct {
-		Data []valuesItem `yaml:"data"`
-	} `yaml:"spec"`
+	Metadata valuesMetadata `yaml:"metadata"`
+	Spec     valuesSpec     `yaml:"spec"`
+}
+
+// valuesMetadata values.yaml 의 metadata.
+type valuesMetadata struct {
+	Type        string            `yaml:"type"`
+	Annotations map[string]string `yaml:"annotations"`
+	Labels      map[string]string `yaml:"labels"`
+}
+
+// valuesSpec values.yaml 의 spec.
+type valuesSpec struct {
+	Data []valuesItem `yaml:"data"`
 }
 
 // valuesItem values.yaml 의 spec.data 항목 하나.
@@ -586,7 +595,7 @@ func parseValues(valuesYAML []byte) (valuesDoc, string, *syncFailure) {
 // decodeValues values.yaml 을 푼다. 쓴 것과 다른 값이 조용히 동기화되지 않도록 다음은 에러다.
 //   - 모르는 키(오타, 지원하지 않는 필드)와 같은 매핑 안의 중복 키. 병합 키(<<)로 가져온 키를 다시 쓰는 것은
 //     덮어쓰기라 허용한다.
-//   - 내용이 있는 두 번째 문서(---). 첫 문서만 쓰므로 나머지가 버려진다.
+//   - 내용이 있는 문서(---로 나뉜)가 둘 이상. 하나만 쓰므로 나머지가 버려진다. 빈 문서는 앞뒤 어디에 있어도 된다.
 //
 // sigs.k8s.io/yaml 을 쓰지 않는 이유: YAML 1.1 로 읽어 JSON 으로 바꾸므로 따옴표 없는 n/on/yes 가 bool 이 되어
 // 문자열 필드에 "false"/"true" 로 들어가고, encoding/json 이 키 대소문자를 가리지 않아 jsonKey 와 jsonkey 가
@@ -594,34 +603,60 @@ func parseValues(valuesYAML []byte) (valuesDoc, string, *syncFailure) {
 func decodeValues(valuesYAML []byte) (valuesDoc, error) {
 
 	var doc valuesDoc
-	dec := yaml.NewDecoder(bytes.NewReader(valuesYAML))
-	dec.KnownFields(true)
-	if err := dec.Decode(&doc); err != nil {
-		if errors.Is(err, io.EOF) {
+	idx, err := contentDocumentIndex(valuesYAML)
+	if err != nil || idx < 0 {
 
-			// 빈 파일. metadata.type 이 없으므로 parseValues 가 InvalidType 으로 알린다.
-			return doc, nil
-		}
-
+		// idx < 0: 빈 파일. metadata.type 이 없으므로 parseValues 가 InvalidType 으로 알린다.
 		return doc, err
 	}
 
-	for {
-		var extra yaml.Node
-		err := dec.Decode(&extra)
+	// 내용이 있는 문서까지 차례로 읽는다. 앞의 빈 문서는 0 값으로 풀리고 버려진다.
+	dec := yaml.NewDecoder(bytes.NewReader(valuesYAML))
+	dec.KnownFields(true)
+	for range idx + 1 {
+		doc = valuesDoc{}
+		if err := dec.Decode(&doc); err != nil {
+
+			return valuesDoc{}, err
+		}
+	}
+
+	return doc, nil
+}
+
+// contentDocumentIndex 내용이 있는 문서의 순번(0부터). 없으면 -1, 둘 이상이면 에러.
+func contentDocumentIndex(valuesYAML []byte) (int, error) {
+
+	dec := yaml.NewDecoder(bytes.NewReader(valuesYAML))
+	found, count := -1, 0
+	for i := 0; ; i++ {
+		var n yaml.Node
+		err := dec.Decode(&n)
 		if errors.Is(err, io.EOF) {
 
-			return doc, nil
+			break
 		}
 		if err != nil {
 
-			return doc, err
+			return -1, err
 		}
-		if !isEmptyDocument(&extra) {
+		if isEmptyDocument(&n) {
 
-			return doc, errors.New("values.yaml must contain a single YAML document; found content after ---")
+			continue
+		}
+
+		count++
+		if found < 0 {
+
+			found = i
 		}
 	}
+	if count > 1 {
+
+		return -1, fmt.Errorf("values.yaml must contain a single YAML document; found %d documents with content", count)
+	}
+
+	return found, nil
 }
 
 // isEmptyDocument 끝에 붙은 --- 처럼 내용이 없는(null) 문서인지.
@@ -1148,6 +1183,7 @@ func (r *OctoVaultReconciler) updateStatusIfChanged(ctx context.Context, ov *oct
 // 동기화의 기록이므로 실패해도 지우지 않는다. 실패 한 번으로 상태가 실제 대상과 어긋나지 않게 한다.
 func fail(prev octovaultv1alpha1.OctoVaultStatus, reason, msg string) octovaultv1alpha1.OctoVaultStatus {
 
+	msg = statusMessage(msg)
 	next := prev
 	next.Phase = octovaultv1alpha1.OVPhaseFailed
 	next.Message = msg

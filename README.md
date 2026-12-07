@@ -185,8 +185,10 @@ status:
 
 Only the keys shown below are accepted, spelled exactly as shown (keys are case-sensitive). An unknown key (a
 typo such as `jsonKye` or `jsonkey`, or a field this version does not support), a key repeated in the same
-mapping, or a second YAML document after `---` fails the sync with `ParseFailed`, instead of being dropped
-silently. Overriding a key brought in with a merge key (`<<: *base`) is allowed. Values are read as YAML 1.2:
+mapping, or more than one YAML document with content (separated by `---`) fails the sync with `ParseFailed`,
+instead of being dropped silently. Empty documents are fine. Overriding a key brought in with a merge key
+(`<<: *base`) is allowed; define the anchor inside `spec.data` (for example on the first item), since an
+extra top-level key that only holds an anchor is an unknown key. Values are read as YAML 1.2:
 unquoted `on`, `yes` or `n` stay as written.
 
 #### ConfigMap
@@ -348,9 +350,10 @@ Breaking changes to check before upgrading:
 - **`values.yaml` is parsed strictly.** Earlier versions dropped any key they did not know (so a typo like
   `jsonKye` silently read the whole value), kept the last of two repeated keys, matched keys case-insensitively
   and ignored everything after a `---`. Now an unknown key, a repeated key, a key in a different case
-  (`jsonkey`, `Metadata`) or a second document fails with `ParseFailed`; the message names the key and line,
+  (`jsonkey`, `Metadata`) or a second document with content fails with `ParseFailed`; the message names the key and line,
   and the existing target is left as it is. Before upgrading, remove extra keys (including top-level ones next
-  to `metadata` and `spec`) and repeated keys, and fix the case of keys. To find affected objects after upgrading:
+  to `metadata` and `spec`; move an anchor kept in such a key into `spec.data`) and repeated keys, and fix the
+  case of keys. To find affected objects after upgrading:
 
   ```bash
   kubectl get octovault -A -o json | jq -r '.items[]
