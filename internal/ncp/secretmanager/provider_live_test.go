@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -65,6 +66,7 @@ func TestLive_GetSecret(t *testing.T) {
 }
 
 // TestLive_KREndpoints 한국 리전의 두 엔드포인트(kr, kr-global)를 실제로 호출한다. 기본 빌드에서는 빠진다.
+// NCP_LIVE_SECRET_ID 는 ENABLE 상태인 시크릿의 ID 나 이름이어야 한다.
 //
 //	NCLOUD_ACCESS_KEY_ID=... NCLOUD_SECRET_KEY=... NCP_LIVE_SECRET_ID=<secretId> \
 //	  go test -tags ncp_live -run TestLive_KREndpoints -v ./internal/ncp/secretmanager/
@@ -99,7 +101,14 @@ func TestLive_KREndpoints(t *testing.T) {
 			readable++
 			t.Logf("endpoint=%s secret readable (version=%s)", name, meta.VersionID)
 		case errors.As(err, &apiErr):
-			t.Logf("endpoint=%s secret not readable: HTTP %d errorCode=%s (expected at the endpoint that does not match the key isolation type)", name, apiErr.HTTPStatus, apiErr.Code)
+			// 키 격리 유형이 맞지 않으면 4xx 가 온다(kr-global 은 HTTP 400 errorCode=500001 로 실측). 서버 오류,
+			// throttling, 권한 없음, 인증 실패는 엔드포인트가 제대로 답하지 못한 것이므로 실패로 본다.
+			require.False(t, apiErr.Temporary() || apiErr.AuthenticationFailed() || isPermissionCode(apiErr.Code),
+				"endpoint=%s: %v", name, err)
+			t.Logf("endpoint=%s secret not readable: HTTP %d errorCode=%s", name, apiErr.HTTPStatus, apiErr.Code)
+		case isName(id) && strings.Contains(err.Error(), "no secret named"):
+			// NCP_LIVE_SECRET_ID 에 이름을 줬고 이 엔드포인트의 목록에 없다.
+			t.Logf("endpoint=%s secret not readable: not in this endpoint's list", name)
 		default:
 			t.Fatalf("endpoint=%s: %v", name, err)
 		}

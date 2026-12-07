@@ -21,8 +21,9 @@ const (
 	serviceNotFound         = "501001"
 	serviceForbidden        = "501006"
 
-	// serviceOperationNotSupported 지금 시크릿 상태에서는 할 수 없는 요청이다. 비활성화했거나 삭제를 예약한
-	// 시크릿의 값을 읽으면 HTTP 400 과 함께 온다(2026-12-07, 삭제한 시크릿으로 실측).
+	// serviceOperationNotSupported 지금 시크릿 상태에서는 할 수 없는 요청이다. 삭제를 예약한(REVOKE) 시크릿의
+	// 값을 읽으면 HTTP 400 과 함께 온다(2026-12-07 실측). 비활성화한 시크릿도 값을 읽을 수 없다고 문서에 있어
+	// 같은 코드일 것으로 보지만 실측하지 않았다.
 	serviceOperationNotSupported = "501007"
 )
 
@@ -119,7 +120,7 @@ func hint(status int, code string) string {
 	case status == http.StatusForbidden:
 		return "permission denied; the key needs View/getSecretValue, View/getSecretDetail and View/getSecretList"
 	case code == serviceOperationNotSupported:
-		return "not supported in the secret's current state; a disabled secret or one scheduled for deletion cannot be read"
+		return "not supported in the secret's current state; a secret scheduled for deletion cannot be read (likely also a disabled one)"
 	case code == serviceNotFound:
 		return "secret not found at this endpoint; a secret is only visible at the endpoint that matches its KMS key isolation type"
 	case code == gatewayNotFound:

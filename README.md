@@ -513,7 +513,7 @@ If the old key is deleted before the controller picks up the new one, NCP items 
 |---|---|
 | `NcpNotConfigured` | The controller runs without NCP (`NCP_SM_ENABLED` is not `true`). |
 | `NcpEndpointNotAllowed` | The item's `ncpEndpoint` is not in `NCP_SM_ALLOWED_ENDPOINTS`. |
-| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, endpoint mismatch, authentication, a disabled secret or one scheduled for deletion). |
+| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, endpoint mismatch, authentication, a secret scheduled for deletion). |
 | `NcpSecretJSONKeyError` | `jsonKey` was not found in the value. |
 | `InvalidData` | Missing `name`, an unknown `stage` or `ncpEndpoint`, or an NCP-only field on another type. |
 
