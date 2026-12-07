@@ -498,7 +498,7 @@ If the old key is deleted before the controller picks up the new one, NCP items 
 | Reason | Meaning |
 |---|---|
 | `NcpNotConfigured` | The controller runs without NCP (`NCP_SM_ENABLED` is not `true`). |
-| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, a global-key secret, authentication, a secret scheduled for deletion). |
+| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, authentication, a secret scheduled for deletion, a possible global-key secret). |
 | `NcpSecretJSONKeyError` | `jsonKey` was not found in the value. |
 | `InvalidData` | Missing `name`, an unknown `stage`, or an NCP-only field on another type. |
 

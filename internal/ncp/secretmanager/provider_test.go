@@ -318,7 +318,7 @@ func TestGetSecret_ErrorClassification(t *testing.T) {
 		{"gateway permission is not reported as auth failure", 401, "210", "View/getSecretValue", false},
 		{"redirect", 302, "", "redirects are not followed", false},
 		{"service forbidden", 403, "501006", "View/getSecretValue", false},
-		{"bad request", 400, "", "global KMS key is not supported", false},
+		{"bad request", 400, "", "one possible cause: the secret is encrypted with a global KMS key", false},
 		{"secret scheduled for deletion", 400, "501007", "scheduled for deletion", false},
 		{"throttled", 429, "", "temporary", true},
 		{"server error", 503, "", "temporary", true},
