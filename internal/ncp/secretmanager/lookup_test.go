@@ -133,7 +133,7 @@ func newTestRouter(t *testing.T, cfg RouterConfig) (*Router, map[string]*fakeNCP
 func TestRouter(t *testing.T) {
 
 	ctx := context.Background()
-	r, fakes := newTestRouter(t, RouterConfig{Default: "KR", Allowed: []string{"kr-global"}})
+	r, _ := newTestRouter(t, RouterConfig{Default: "KR", Allowed: []string{"kr-global"}})
 	require.Equal(t, EndpointKR, r.Default())
 	require.Equal(t, []string{EndpointKR, EndpointKRGlobal}, r.Endpoints())
 
@@ -145,12 +145,21 @@ func TestRouter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "from-kr-global", string(v))
 
-	_, _, err = r.GetSecret(ctx, SecretRef{Endpoint: "jp", Secret: testSecretID})
-	require.ErrorIs(t, err, ErrEndpointNotAllowed)
-	require.Zero(t, fakes[EndpointJP].calls.Load())
+	for _, e := range []string{"https://evil.example", "jp"} {
+		_, _, err = r.GetSecret(ctx, SecretRef{Endpoint: e, Secret: testSecretID})
+		require.ErrorContains(t, err, "unknown NCP endpoint", e)
+	}
+}
 
-	_, _, err = r.GetSecret(ctx, SecretRef{Endpoint: "https://evil.example", Secret: testSecretID})
-	require.ErrorContains(t, err, "unknown NCP endpoint")
+// 허용하지 않은 엔드포인트로는 요청을 보내지 않는다.
+func TestRouter_EndpointNotAllowed(t *testing.T) {
+
+	r, fakes := newTestRouter(t, RouterConfig{Default: EndpointKR})
+	require.Equal(t, []string{EndpointKR}, r.Endpoints())
+
+	_, _, err := r.GetSecret(context.Background(), SecretRef{Endpoint: EndpointKRGlobal, Secret: testSecretID})
+	require.ErrorIs(t, err, ErrEndpointNotAllowed)
+	require.Zero(t, fakes[EndpointKRGlobal].calls.Load())
 }
 
 func TestNewRouter_RejectsUnknownEndpoints(t *testing.T) {
