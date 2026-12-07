@@ -21,6 +21,39 @@ func invalidData(format string, args ...any) *itemFailure {
 	return &itemFailure{reason: "InvalidData", message: fmt.Sprintf(format, args...)}
 }
 
+func stageNotSupported(key string) *itemFailure {
+	return invalidData("data item %q: stage is only supported for NcpSecretManager", key)
+}
+
+// isTextType type 을 비우거나 Text 면 values.yaml 의 value 를 그대로 쓴다.
+func isTextType(typ string) bool {
+
+	t := strings.ToLower(strings.TrimSpace(typ))
+
+	return t == "" || t == "text"
+}
+
+// hasStage stage 가 공백뿐이면 쓰지 않은 것으로 본다. NCP 도 같은 기준(ncpsm.NormalizeStage)이다.
+func hasStage(it valuesItem) bool {
+	return strings.TrimSpace(it.Stage) != ""
+}
+
+// resolveConfigMapItem ConfigMap 항목 하나의 값. ConfigMap 은 평문으로 저장되고 누구나 읽기 쉬우므로
+// 외부 시크릿 소스는 받지 않는다. 예전에는 type 을 보지 않아 외부 소스 항목이 빈 값으로 조용히 써졌다.
+func resolveConfigMapItem(key string, it valuesItem) (string, *itemFailure) {
+	if !isTextType(it.Type) {
+
+		return "", &itemFailure{reason: "UnsupportedDataType",
+			message: fmt.Sprintf("data.type %q for key %q is only supported when metadata.type is Secret", it.Type, key)}
+	}
+	if hasStage(it) {
+
+		return "", stageNotSupported(key)
+	}
+
+	return it.Value, nil
+}
+
 // itemResolver 외부 소스 타입 하나의 값을 가져온다. 성공하면 값과 status.externalRefs 항목을 돌려준다.
 type itemResolver func(ctx context.Context, key string, it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *itemFailure)
 
@@ -28,24 +61,23 @@ type itemResolver func(ctx context.Context, key string, it valuesItem) ([]byte, 
 // 타입은 해당 resolver 로 가져온다. 외부 소스가 아니면 ref 는 nil 이다.
 func (r *OctoVaultReconciler) resolveSecretItem(ctx context.Context, key string, it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *itemFailure) {
 
-	typ := strings.ToLower(strings.TrimSpace(it.Type))
-	if typ == "" || typ == "text" {
-		if it.Stage != "" {
+	if isTextType(it.Type) {
+		if hasStage(it) {
 
-			return nil, nil, invalidData("Secret data item %q: stage is only supported for NcpSecretManager", key)
+			return nil, nil, stageNotSupported(key)
 		}
 
 		return []byte(it.Value), nil, nil
 	}
 
-	resolve, stageAllowed := r.resolverFor(typ)
+	resolve, stageAllowed := r.resolverFor(strings.ToLower(strings.TrimSpace(it.Type)))
 	if resolve == nil {
 
 		return nil, nil, &itemFailure{reason: "UnsupportedDataType", message: fmt.Sprintf("unsupported data.type %q for key %q", it.Type, key)}
 	}
-	if it.Stage != "" && !stageAllowed {
+	if hasStage(it) && !stageAllowed {
 
-		return nil, nil, invalidData("Secret data item %q: stage is only supported for NcpSecretManager", key)
+		return nil, nil, stageNotSupported(key)
 	}
 
 	return resolve(ctx, key, it)
@@ -140,7 +172,7 @@ func (r *OctoVaultReconciler) resolveAwsParameterStore(ctx context.Context, k st
 }
 
 // resolveNcpSecretManager name 은 secretId(콘솔의 Secret ID)다. stage 를 비우면 active.
-// NCP 는 값마다 버전 ID 가 없으므로 VersionID 는 비우고 VersionStages 에 쓴 스테이지를 남긴다.
+// VersionID 는 시크릿이 마지막으로 바뀐 시각이다(ncpsm.Meta.VersionID). NCP 에는 값 버전 ID 가 없다.
 func (r *OctoVaultReconciler) resolveNcpSecretManager(ctx context.Context, k string, it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *itemFailure) {
 	if r.NcpSM == nil {
 
@@ -179,6 +211,7 @@ func (r *OctoVaultReconciler) resolveNcpSecretManager(ctx context.Context, k str
 	return val, &octovaultv1alpha1.ExternalRefStatus{
 		Provider:      extsrc.ProviderNcpSecretManager,
 		Name:          secretID,
+		VersionID:     meta.VersionID,
 		VersionStages: []string{meta.Stage},
 		Key:           k,
 	}, nil

@@ -16,12 +16,17 @@ import (
 //	NCP_SM_ENABLED          true 일 때만 만든다. 아니면 nil, nil (NCP 로 가는 요청이 전혀 없다).
 //	NCP_SM_ENDPOINT         기본 ncpsm.DefaultEndpoint (한국 리전, KMS 리전 격리 키).
 //	NCP_SM_TTL              조회 결과 캐시 TTL. 기본 1m.
+//	NCP_CACHE_MAX_ENTRIES   캐시 크기. 기본 ttlcache.DefaultMaxEntries, 상한 maxExternalCacheEntries.
 //	NCLOUD_ACCESS_KEY_ID / NCLOUD_SECRET_KEY            정적 키(환경변수).
 //	NCLOUD_ACCESS_KEY_ID_FILE / NCLOUD_SECRET_KEY_FILE  정적 키(마운트한 파일). 재시작 없이 교체할 수 있다.
 //	NCP_USE_SERVER_ROLE     true 면 다른 출처가 없을 때 Server Role 을 쓴다.
 //
 // Pod Identity 는 웹훅이 주입한 환경변수로 알아챈다. 출처 선택 규칙은 internal/ncp/credentials 참고.
-func ncpSecretManagerFromEnv(getenv func(string) string, cacheMax int) (*ncpsm.Provider, credentials.Source, error) {
+//
+// 돌려주는 provider 는 인터페이스 타입이다. 만들지 않았으면 nil 인터페이스라서 그대로 컨트롤러에 넣어도
+// "설정되지 않음"(NcpNotConfigured)으로 처리된다. 꺼져 있으면 NCP_SM_ENABLED 외의 설정은 읽지 않는다
+// (쓰지 않는 설정의 경고를 남기지 않는다).
+func ncpSecretManagerFromEnv(getenv func(string) string) (controller.NcpSecretsProvider, credentials.Source, error) {
 
 	enabled, err := boolEnv(getenv, "NCP_SM_ENABLED")
 	if err != nil || !enabled {
@@ -48,7 +53,7 @@ func ncpSecretManagerFromEnv(getenv func(string) string, cacheMax int) (*ncpsm.P
 
 	p, err := ncpsm.New(ncpEndpoint(getenv), creds, ncpsm.WithCache(ncpsm.CacheOptions{
 		TTL:        controller.ParseDurationOr(getenv("NCP_SM_TTL"), time.Minute),
-		MaxEntries: cacheMax,
+		MaxEntries: cacheMaxEntriesEnv(getenv, "NCP_CACHE_MAX_ENTRIES"),
 	}))
 	if err != nil {
 
@@ -85,15 +90,4 @@ func boolEnv(getenv func(string) string, key string) (bool, error) {
 	}
 
 	return b, nil
-}
-
-// ncpSecretsProvider nil *ncpsm.Provider 를 인터페이스에 그대로 넣으면 nil 이 아닌 인터페이스가 되어
-// 컨트롤러의 "설정되지 않음" 확인(r.NcpSM == nil)을 지나친다. 그래서 nil 이면 nil 인터페이스를 돌려준다.
-func ncpSecretsProvider(p *ncpsm.Provider) controller.NcpSecretsProvider {
-	if p == nil {
-
-		return nil
-	}
-
-	return p
 }

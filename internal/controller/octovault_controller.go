@@ -604,7 +604,14 @@ func (r *OctoVaultReconciler) applyOutput(ctx context.Context, ov *octovaultv1al
 				r.updateStatusIfChanged(ctx, ov, fail(ov.Status, "InvalidData", "data.key must be non-empty"))
 				return appliedOutput{}, ctrl.Result{RequeueAfter: poll}, nil
 			}
-			data[k] = it.Value
+
+			v, f := resolveConfigMapItem(k, it)
+			if f != nil {
+
+				r.updateStatusIfChanged(ctx, ov, fail(ov.Status, f.reason, f.message))
+				return appliedOutput{}, ctrl.Result{RequeueAfter: poll}, nil
+			}
+			data[k] = v
 		}
 		appliedHash = sha256OfStringMap(data)
 
@@ -1235,7 +1242,7 @@ func summarizeExtRefs(refs []octovaultv1alpha1.ExternalRefStatus) string {
 			st = "[" + strings.Join(r.VersionStages, ",") + "]"
 		}
 
-		// key=name@vid[stages]. 버전 ID 가 없는 provider(NCP)는 key=name[stages].
+		// key=name@vid[stages]. 버전 ID 가 비어 있으면 key=name[stages].
 		vid := ""
 		if r.VersionID != "" {
 

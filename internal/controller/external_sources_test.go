@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 
 	octovaultv1alpha1 "github.com/octovault/octovault/api/v1alpha1"
@@ -21,9 +22,10 @@ import (
 
 // fakeNcpProvider 받은 (secretId, stage) 를 기록한다. values 는 secretId -> stage -> 값.
 type fakeNcpProvider struct {
-	calls  [][2]string
-	values map[string]map[string]string
-	err    error
+	calls   [][2]string
+	values  map[string]map[string]string
+	version string
+	err     error
 }
 
 func (p *fakeNcpProvider) GetSecret(_ context.Context, secretID, stage string) ([]byte, ncpsm.Meta, error) {
@@ -40,7 +42,10 @@ func (p *fakeNcpProvider) GetSecret(_ context.Context, secretID, stage string) (
 		return nil, ncpsm.Meta{}, errors.New("no such stage")
 	}
 
-	return []byte(v), ncpsm.Meta{Stage: map[string]string{"active": "ACTIVE", "previous": "PREVIOUS", "pending": "PENDING"}[stage]}, nil
+	return []byte(v), ncpsm.Meta{
+		Stage:     map[string]string{"active": "ACTIVE", "previous": "PREVIOUS", "pending": "PENDING"}[stage],
+		VersionID: p.version,
+	}, nil
 }
 
 func (p *fakeNcpProvider) ExtractJSONKey(value []byte, jsonKey string) ([]byte, error) {
@@ -74,7 +79,7 @@ func TestOctoVault_NcpSecretManager_SyncsValuesAndStatus(t *testing.T) {
 	const path = "values/ncp.yaml"
 
 	rec, cl, ov := newUpdateMetaReconciler(t, path, &staticFetcher{files: map[string][]byte{path: ncpSecretYAML}, rev: "rev1"})
-	ncp := &fakeNcpProvider{values: map[string]map[string]string{ncpTestSecretID: {
+	ncp := &fakeNcpProvider{version: "2025-07-22T04:37:01.411Z", values: map[string]map[string]string{ncpTestSecretID: {
 		"active":   `{"test-key":"test-value"}`,
 		"previous": `{"test-key":"old-value"}`,
 	}}}
@@ -98,11 +103,108 @@ func TestOctoVault_NcpSecretManager_SyncsValuesAndStatus(t *testing.T) {
 	require.Len(t, updated.Status.ExternalRefs, 3)
 	// 사용자에게 보이는 값이므로 상수가 아니라 문자열로 고정한다.
 	assert.Equal(t, octovaultv1alpha1.ExternalRefStatus{
-		Provider: "NcpSecretManager", Name: ncpTestSecretID, VersionStages: []string{"PREVIOUS"}, Key: "OLD",
+		Provider: "NcpSecretManager", Name: ncpTestSecretID, VersionID: "2025-07-22T04:37:01.411Z", VersionStages: []string{"PREVIOUS"}, Key: "OLD",
 	}, updated.Status.ExternalRefs[2])
-	// 버전 ID 가 없으면 "@" 없이 key=name[stages].
-	assert.Contains(t, updated.Status.ExternalRefsSummary, "TEST_KEY="+ncpTestSecretID+"[ACTIVE]")
-	assert.NotContains(t, updated.Status.ExternalRefsSummary, ncpTestSecretID+"@")
+	assert.Contains(t, updated.Status.ExternalRefsSummary, "TEST_KEY="+ncpTestSecretID+"@2025-07-22T04:37:01.411Z[ACTIVE]")
+}
+
+// 같은 값으로 교체돼도(데이터 해시는 그대로) 버전이 바뀌면 status.externalRefs 가 갱신돼야 한다.
+func TestOctoVault_NcpSecretManager_RotationIsRecorded(t *testing.T) {
+
+	ctx := context.Background()
+	const path = "values/ncp.yaml"
+
+	rec, cl, ov := newUpdateMetaReconciler(t, path, &staticFetcher{files: map[string][]byte{path: ncpSecretYAML}, rev: "rev1"})
+	ncp := &fakeNcpProvider{version: "2025-07-22T04:37:01.411Z", values: map[string]map[string]string{ncpTestSecretID: {
+		"active":   `{"test-key":"test-value"}`,
+		"previous": `{"test-key":"old-value"}`,
+	}}}
+	rec.NcpSM = ncp
+	key := client.ObjectKey{Name: ov.Name, Namespace: ov.Namespace}
+
+	get := func() octovaultv1alpha1.OctoVault {
+
+		var o octovaultv1alpha1.OctoVault
+		require.NoError(t, cl.Get(ctx, key, &o))
+
+		return o
+	}
+
+	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	first := get()
+
+	ncp.version = "2025-10-20T03:00:00.000Z"
+	_, err = rec.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	second := get()
+
+	assert.Equal(t, first.Status.AppliedDataHash, second.Status.AppliedDataHash)
+	assert.Equal(t, "2025-10-20T03:00:00.000Z", second.Status.ExternalRefs[0].VersionID)
+	assert.NotEqual(t, first.Status.ExternalRefsSummary, second.Status.ExternalRefsSummary)
+}
+
+func TestOctoVault_ConfigMap_RejectsExternalSource(t *testing.T) {
+
+	ctx := context.Background()
+	const path = "values/cm.yaml"
+	yaml := []byte(`
+metadata:
+  type: ConfigMap
+spec:
+  data:
+    - key: PLAIN
+      value: v
+    - key: TOKEN
+      type: NcpSecretManager
+      name: ` + ncpTestSecretID + "\n")
+
+	rec, cl, ov := newUpdateMetaReconciler(t, path, &staticFetcher{files: map[string][]byte{path: yaml}, rev: "rev1"})
+	ncp := &fakeNcpProvider{values: map[string]map[string]string{ncpTestSecretID: {"active": "secret"}}}
+	rec.NcpSM = ncp
+
+	_, err := rec.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: ov.Name, Namespace: ov.Namespace}})
+	require.NoError(t, err)
+
+	var updated octovaultv1alpha1.OctoVault
+	require.NoError(t, cl.Get(ctx, client.ObjectKey{Name: ov.Name, Namespace: ov.Namespace}, &updated))
+	assert.Equal(t, octovaultv1alpha1.OVPhaseFailed, updated.Status.Phase)
+	cond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+	require.NotNil(t, cond)
+	assert.Equal(t, "UnsupportedDataType", cond.Reason)
+	assert.Empty(t, ncp.calls)
+
+	var cm corev1.ConfigMap
+	assert.True(t, apierrors.IsNotFound(cl.Get(ctx, client.ObjectKey{Name: ov.Spec.TargetName, Namespace: ov.Namespace}, &cm)))
+}
+
+// ConfigMap 은 평문이므로 외부 시크릿 소스를 받지 않는다. 예전에는 빈 값으로 조용히 써졌다.
+func TestResolveConfigMapItem(t *testing.T) {
+
+	cases := []struct {
+		name       string
+		it         valuesItem
+		want       string
+		wantReason string
+	}{
+		{name: "text", it: valuesItem{Value: "v"}, want: "v"},
+		{name: "explicit text", it: valuesItem{Type: " Text ", Value: "v"}, want: "v"},
+		{name: "blank stage is not a stage", it: valuesItem{Value: "v", Stage: "  "}, want: "v"},
+		{name: "stage", it: valuesItem{Value: "v", Stage: "active"}, wantReason: "InvalidData"},
+		{name: "ncp", it: valuesItem{Type: "NcpSecretManager", Name: "id1"}, wantReason: "UnsupportedDataType"},
+		{name: "aws", it: valuesItem{Type: "AwsSecretManager", Name: "x"}, wantReason: "UnsupportedDataType"},
+	}
+	for _, tc := range cases {
+		v, f := resolveConfigMapItem("K", tc.it)
+		if tc.wantReason != "" {
+
+			require.NotNil(t, f, tc.name)
+			assert.Equal(t, tc.wantReason, f.reason, tc.name)
+			continue
+		}
+		require.Nil(t, f, tc.name)
+		assert.Equal(t, tc.want, v, tc.name)
+	}
 }
 
 func TestOctoVault_NcpSecretManager_NotConfigured(t *testing.T) {
@@ -154,6 +256,7 @@ func TestResolveSecretItem(t *testing.T) {
 		noCall     bool
 	}{
 		{name: "text", rec: &OctoVaultReconciler{}, it: valuesItem{Value: "v"}, wantVal: "v"},
+		{name: "text with blank stage", rec: &OctoVaultReconciler{}, it: valuesItem{Value: "v", Stage: " "}, wantVal: "v"},
 		{name: "text rejects stage", rec: &OctoVaultReconciler{}, it: valuesItem{Value: "v", Stage: "active"},
 			wantReason: "InvalidData", wantMsg: "stage is only supported for NcpSecretManager"},
 		{name: "unsupported type", rec: &OctoVaultReconciler{}, it: valuesItem{Type: "Vault"},
@@ -177,9 +280,12 @@ func TestResolveSecretItem(t *testing.T) {
 			wantReason: "NcpSecretFetchFailed", wantMsg: "boom"},
 		{name: "ncp jsonKey error", rec: &OctoVaultReconciler{NcpSM: &fakeNcpProvider{values: map[string]map[string]string{"id1": {"active": `{"a":"b"}`}}}},
 			it: valuesItem{Type: "NcpSecretManager", Name: "id1", JSONKey: "missing"}, wantReason: "NcpSecretJSONKeyError"},
-		{name: "ncp stage is case-insensitive", rec: &OctoVaultReconciler{NcpSM: &fakeNcpProvider{values: map[string]map[string]string{"id1": {"pending": "p"}}}},
+		{name: "ncp stage is case-insensitive", rec: &OctoVaultReconciler{NcpSM: &fakeNcpProvider{version: "v9", values: map[string]map[string]string{"id1": {"pending": "p"}}}},
 			it: valuesItem{Type: "NcpSecretManager", Name: "id1", Stage: "PENDING"}, wantVal: "p",
-			wantRef: &octovaultv1alpha1.ExternalRefStatus{Provider: "NcpSecretManager", Name: "id1", VersionStages: []string{"PENDING"}, Key: "K"}},
+			wantRef: &octovaultv1alpha1.ExternalRefStatus{Provider: "NcpSecretManager", Name: "id1", VersionID: "v9", VersionStages: []string{"PENDING"}, Key: "K"}},
+		{name: "ncp blank stage is active", rec: &OctoVaultReconciler{NcpSM: &fakeNcpProvider{values: map[string]map[string]string{"id1": {"active": "a"}}}},
+			it: valuesItem{Type: "NcpSecretManager", Name: "id1", Stage: "  "}, wantVal: "a",
+			wantRef: &octovaultv1alpha1.ExternalRefStatus{Provider: "NcpSecretManager", Name: "id1", VersionStages: []string{"ACTIVE"}, Key: "K"}},
 	}
 	for _, tc := range cases {
 		val, ref, f := tc.rec.resolveSecretItem(ctx, "K", tc.it)

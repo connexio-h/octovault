@@ -43,18 +43,19 @@ func TestNcpSecretManagerFromEnv(t *testing.T) {
 			"NCP_SM_ENDPOINT": "http://ocapi-kr.ncloud.com/secretmanager"}, wantErr: "https"},
 	}
 	for _, tc := range cases {
-		p, src, err := ncpSecretManagerFromEnv(envMap(tc.env), 10)
+		p, src, err := ncpSecretManagerFromEnv(envMap(tc.env))
+		// assert.Nil 은 nil 포인터를 담은 인터페이스도 nil 로 본다. 컨트롤러는 == nil 로 보므로 똑같이 본다.
 		if tc.wantErr != "" {
 
 			require.ErrorContains(t, err, tc.wantErr, tc.name)
-			assert.Nil(t, p, tc.name)
+			assert.True(t, p == nil, tc.name)
 			continue
 		}
 
 		require.NoError(t, err, tc.name)
 		if tc.wantNil {
 
-			assert.Nil(t, p, tc.name)
+			assert.True(t, p == nil, tc.name)
 			continue
 		}
 		require.NotNil(t, p, tc.name)
@@ -62,24 +63,32 @@ func TestNcpSecretManagerFromEnv(t *testing.T) {
 	}
 }
 
-// nil 포인터를 인터페이스에 넣으면 nil 이 아니게 되어 컨트롤러가 NcpNotConfigured 를 못 낸다.
-func TestNcpSecretsProvider_NilStaysNil(t *testing.T) {
-	assert.Nil(t, ncpSecretsProvider(nil))
+// 꺼져 있으면 NCP_SM_ENABLED 만 읽는다. 다른 NCP 설정(예: 잘못된 NCP_CACHE_MAX_ENTRIES)으로 경고를 남기지 않는다.
+func TestNcpSecretManagerFromEnv_DisabledReadsOnlyEnabledFlag(t *testing.T) {
+
+	var read []string
+	getenv := func(k string) string {
+
+		read = append(read, k)
+
+		return map[string]string{"NCP_CACHE_MAX_ENTRIES": "2e+06", "NCP_SM_ENDPOINT": "http://x"}[k]
+	}
+
+	p, _, err := ncpSecretManagerFromEnv(getenv)
+	require.NoError(t, err)
+	assert.True(t, p == nil)
+	assert.Equal(t, []string{"NCP_SM_ENABLED"}, read)
 }
 
 func TestCacheMaxEntriesEnv(t *testing.T) {
 
-	const key = "OCTOVAULT_TEST_CACHE_MAX"
-
-	t.Setenv(key, "")
-	assert.Equal(t, ttlcache.DefaultMaxEntries, cacheMaxEntriesEnv(key))
-
-	t.Setenv(key, "2e+06")
-	assert.Equal(t, ttlcache.DefaultMaxEntries, cacheMaxEntriesEnv(key))
-
-	t.Setenv(key, "500")
-	assert.Equal(t, 500, cacheMaxEntriesEnv(key))
-
-	t.Setenv(key, "999999999")
-	assert.Equal(t, maxExternalCacheEntries, cacheMaxEntriesEnv(key))
+	const key = "CACHE_MAX"
+	for v, want := range map[string]int{
+		"":          ttlcache.DefaultMaxEntries,
+		"2e+06":     ttlcache.DefaultMaxEntries,
+		"500":       500,
+		"999999999": maxExternalCacheEntries,
+	} {
+		assert.Equal(t, want, cacheMaxEntriesEnv(envMap(map[string]string{key: v}), key), v)
+	}
 }
