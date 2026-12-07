@@ -183,6 +183,10 @@ status:
 `values.yaml` must be under 1MB: GitHub's contents API does not return larger files inline, and the resulting
 `ConfigMap`/`Secret` is limited to 1MiB anyway.
 
+Only the keys shown below are accepted. An unknown key (a typo such as `jsonKye`, or a field this version
+does not support) or a key repeated in the same mapping fails the sync with `ParseFailed` and names the key,
+instead of being dropped silently. Key names are case-insensitive (`jsonkey` works like `jsonKey`).
+
 #### ConfigMap
 ```yaml
 metadata:
@@ -339,7 +343,19 @@ Breaking changes to check before upgrading:
   points at a number, it is copied exactly as written; when it points at an object or array, that value is
   re-encoded as compact JSON (whitespace dropped, object keys sorted) with its numbers left as written. The
   resulting Secret value can change on the first sync after upgrading.
-- **`stage` on non-NCP items now fails the sync.** `values.yaml` is parsed leniently, so a
+- **Unknown and duplicate keys in `values.yaml` now fail the sync.** Earlier versions dropped any key they did
+  not know (so a typo like `jsonKye` silently read the whole value) and kept the last of two repeated keys.
+  Such a file now fails with `ParseFailed` and a message naming the key, and the existing target is left as it
+  is. Before upgrading, remove extra keys (including top-level ones next to `metadata` and `spec`) and
+  repeated keys. To find affected objects after upgrading:
+
+  ```bash
+  kubectl get octovault -A -o json | jq -r '.items[]
+    | select(any(.status.conditions[]?; .type=="Ready" and .reason=="ParseFailed"))
+    | "\(.metadata.namespace)/\(.metadata.name): \(.status.conditions[] | select(.type=="Ready") | .message)"'
+  ```
+
+- **`stage` on non-NCP items now fails the sync.** `values.yaml` used to be parsed leniently, so a
   `stage:` on a `Text`, `AwsSecretManager` or `AwsParameterStore` item used to be ignored silently. Those items
   now fail with `InvalidData` ("stage is only supported for NcpSecretManager"): someone who wrote
   `stage: previous` on an AWS item expects the previous value and would otherwise get the current one. Remove the

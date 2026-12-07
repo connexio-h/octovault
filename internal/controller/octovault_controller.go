@@ -161,31 +161,34 @@ func buildSysAnnotations(ov *octovaultv1alpha1.OctoVault, dataHash string) map[s
 // ConfigMap/Secret 공용: metadata.type
 // ConfigMap: spec.data[].{key.value}
 // Secret: spec.data[].{key,type,value,name}
+//
+// sigs.k8s.io/yaml 은 YAML 을 JSON 으로 바꿔 encoding/json 으로 풀기 때문에 json 태그를 본다(yaml 태그는
+// 쓰이지 않는다). 키 이름은 대소문자를 가리지 않는다. 모르는 키와 중복 키는 parseValues 가 거부한다.
 type valuesDoc struct {
 	Metadata struct {
-		Type        string            `yaml:"type"`
-		Annotations map[string]string `yaml:"annotations,omitempty"`
-		Labels      map[string]string `yaml:"labels,omitempty"`
-	} `yaml:"metadata"`
+		Type        string            `json:"type"`
+		Annotations map[string]string `json:"annotations"`
+		Labels      map[string]string `json:"labels"`
+	} `json:"metadata"`
 	Spec struct {
-		Data []valuesItem `yaml:"data"`
-	} `yaml:"spec"`
+		Data []valuesItem `json:"data"`
+	} `json:"spec"`
 }
 
 // valuesItem values.yaml 의 spec.data 항목 하나.
 type valuesItem struct {
-	Key     string `yaml:"key"`
-	Value   string `yaml:"value,omitempty"`   // Text일 때 사용
-	Type    string `yaml:"type,omitempty"`    // "Text" | "AwsSecretManager" | "AwsParameterStore" | "NcpSecretManager"
-	Name    string `yaml:"name,omitempty"`    // 외부 소스의 시크릿/파라미터 식별자(NCP 는 시크릿 이름 또는 ID)
-	JSONKey string `yaml:"jsonKey,omitempty"` // 값이 JSON 일 때 꺼낼 키
+	Key     string `json:"key"`
+	Value   string `json:"value"`   // Text일 때 사용
+	Type    string `json:"type"`    // "Text" | "AwsSecretManager" | "AwsParameterStore" | "NcpSecretManager"
+	Name    string `json:"name"`    // 외부 소스의 시크릿/파라미터 식별자(NCP 는 시크릿 이름 또는 ID)
+	JSONKey string `json:"jsonKey"` // 값이 JSON 일 때 꺼낼 키
 
 	// WithDecryption AwsParameterStore 의 복호화 여부. 생략하면 true 로 본다
 	// (이전 버전은 항상 복호화했으므로 기존 values.yaml 의 동작을 바꾸지 않는다).
-	WithDecryption *bool `yaml:"withDecryption,omitempty"`
+	WithDecryption *bool `json:"withDecryption"`
 
 	// Stage NcpSecretManager 의 스테이지(active | previous | pending). 생략하면 active.
-	Stage string `yaml:"stage,omitempty"`
+	Stage string `json:"stage"`
 }
 
 // errTargetNotOwned 같은 이름의 ConfigMap/Secret 이 이미 있지만 이 OctoVault 가 소유하지 않은 경우.
@@ -562,10 +565,12 @@ func (r *OctoVaultReconciler) validate(valuesYAML, schemaJSON []byte) *syncFailu
 	return nil
 }
 
+// parseValues 모르는 키와 중복 키는 에러다. 그냥 버리면 오타나 지원하지 않는 필드(예: jsonKye, 없어진
+// 필드)가 조용히 무시되어, 쓴 사람이 기대한 것과 다른 값이 동기화된다.
 func parseValues(valuesYAML []byte) (valuesDoc, string, *syncFailure) {
 
 	var doc valuesDoc
-	if err := yaml.Unmarshal(valuesYAML, &doc); err != nil {
+	if err := yaml.UnmarshalStrict(valuesYAML, &doc); err != nil {
 
 		return doc, "", &syncFailure{reason: "ParseFailed", msg: fmt.Sprintf("yaml parse failed: %v", err)}
 	}
