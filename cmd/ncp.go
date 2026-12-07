@@ -19,7 +19,9 @@ import (
 //	NCP_SM_ALLOWED_ENDPOINTS values.yaml 의 ncpEndpoint 로 고를 수 있는 다른 엔드포인트(쉼표로 구분).
 //	                        기본 엔드포인트는 늘 허용된다. 비우면 기본 엔드포인트만 쓴다.
 //	NCP_SM_TTL              조회 결과 캐시 TTL. 기본 1m.
-//	NCP_CACHE_MAX_ENTRIES   캐시 크기. 기본 ttlcache.DefaultMaxEntries, 상한 maxExternalCacheEntries.
+//	NCP_CACHE_MAX_ENTRIES   값 캐시 크기(엔드포인트마다). 기본 ttlcache.DefaultMaxEntries, 상한 maxExternalCacheEntries.
+//	                        AWS_CACHE_MAX_ENTRIES 가 provider 마다인 것과 같다. 허용한 엔드포인트가 n 개면
+//	                        최대 n 배의 값이 메모리에 남을 수 있다.
 //	NCLOUD_ACCESS_KEY_ID / NCLOUD_SECRET_KEY            정적 키(환경변수).
 //	NCLOUD_ACCESS_KEY_ID_FILE / NCLOUD_SECRET_KEY_FILE  정적 키(마운트한 파일). 재시작 없이 교체할 수 있다.
 //	NCP_USE_SERVER_ROLE     true 면 다른 출처가 없을 때 Server Role 을 쓴다.

@@ -74,7 +74,8 @@ type SecretRef struct {
 	Stage string
 }
 
-// Router 엔드포인트별 Provider. 엔드포인트마다 캐시가 따로 있다.
+// Router 엔드포인트별 Provider. 엔드포인트마다 캐시가 따로 있고, CacheOptions.MaxEntries 도 엔드포인트마다
+// 적용된다(엔드포인트마다 시크릿 ID 공간이 달라 나누어 쓸 수 없다).
 type Router struct {
 	def       string
 	providers map[string]*Provider
