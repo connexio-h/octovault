@@ -372,7 +372,7 @@ func main() {
 	case err != nil:
 		setupLog.Error(err, "NCP Secret Manager provider init failed; NcpSecretManager type will be unavailable")
 	case ncpSMProv != nil:
-		setupLog.Info("NCP Secret Manager configured", "endpoint", ncpEndpoint(os.Getenv), "credentials", ncpSource)
+		setupLog.Info("NCP Secret Manager configured", "credentials", ncpSource)
 	}
 
 	targetSecrets, err := newTargetSecretCache(mgr)

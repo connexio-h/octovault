@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,8 +49,21 @@ const (
 	maxErrorBodyBytes = 4 << 10
 )
 
-// secretIDPattern 경로에 그대로 넣으므로 영문자와 숫자만 받는다. 실제 ID 는 64자 hex 다.
-var secretIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{1,128}$`)
+// 시크릿은 이름이나 ID 로 가리킨다. 이름은 3~15자라서 길이로 구분한다(maxNameLen 이하면 이름).
+var (
+	// secretIDPattern 경로에 그대로 넣으므로 영문자와 숫자만 받는다. 실제 ID 는 64자 hex 다.
+	secretIDPattern = regexp.MustCompile(`^[A-Za-z0-9]{16,128}$`)
+
+	// secretNamePattern NCP 의 이름 규칙: 영문으로 시작, 영문·숫자·-·_, 3~15자.
+	secretNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{2,14}$`)
+)
+
+const (
+	maxNameLen = 15
+
+	// MaxListPages 이름을 찾을 때 읽는 목록의 최대 페이지 수(한 페이지 20개). 이보다 많으면 ID 를 쓴다.
+	MaxListPages = 50
+)
 
 // Meta 조회한 값의 메타데이터.
 type Meta struct {
@@ -114,7 +128,12 @@ type Provider struct {
 	now       func() time.Time
 	cacheOpts CacheOptions
 	cache     *ttlcache.Cache[secretEntry]
+
+	// names 이름 -> ID. 키는 하나(namesKey)다. 같은 이름이 여럿이면 ID 를 비워 둔다.
+	names *ttlcache.Cache[map[string]string]
 }
+
+const namesKey = "names"
 
 // secretEntry 캐시 항목. 스테이지 이름(소문자) -> 값, 그리고 그 체인을 읽을 때의 버전.
 type secretEntry struct {
@@ -154,6 +173,7 @@ func New(endpoint string, keys KeySource, opts ...Option) (*Provider, error) {
 	p.cache = ttlcache.New(ttl,
 		ttlcache.WithMaxEntries[secretEntry](p.cacheOpts.MaxEntries),
 		ttlcache.WithEvictHook[secretEntry](ovmetrics.CacheEvictHook(extsrc.ProviderNcpSecretManager)))
+	p.names = ttlcache.New[map[string]string](ttl)
 
 	return p, nil
 }
@@ -201,19 +221,19 @@ func NormalizeStage(stage string) (string, error) {
 	return "", fmt.Errorf("unsupported stage %q (want active, previous or pending)", stage)
 }
 
-// GetSecret secretID 의 stage 값. stage 가 비면 active.
-func (p *Provider) GetSecret(ctx context.Context, secretID, stage string) ([]byte, Meta, error) {
-
-	id := strings.TrimSpace(secretID)
-	if !secretIDPattern.MatchString(id) {
-
-		return nil, Meta{}, fmt.Errorf("ncp sm: invalid secret id %q (letters and digits only)", secretID)
-	}
+// GetSecret secret(이름 또는 ID)의 stage 값. stage 가 비면 active.
+func (p *Provider) GetSecret(ctx context.Context, secret, stage string) ([]byte, Meta, error) {
 
 	st, err := NormalizeStage(stage)
 	if err != nil {
 
 		return nil, Meta{}, fmt.Errorf("ncp sm: %w", err)
+	}
+
+	id, err := p.secretID(ctx, strings.TrimSpace(secret))
+	if err != nil {
+
+		return nil, Meta{}, err
 	}
 
 	entry, err := p.cache.Get(ctx, id, func(ctx context.Context) (secretEntry, error) {
@@ -233,6 +253,94 @@ func (p *Provider) GetSecret(ctx context.Context, secretID, stage string) ([]byt
 	}
 
 	return []byte(v), Meta{Stage: strings.ToUpper(st), VersionID: entry.version}, nil
+}
+
+// secretID s 가 이름이면 목록에서 ID 를 찾고, ID 면 그대로 쓴다. 둘 다 경로에 넣기 전에 문자 집합을 확인한다.
+func (p *Provider) secretID(ctx context.Context, s string) (string, error) {
+	if len(s) > maxNameLen {
+		if !secretIDPattern.MatchString(s) {
+
+			return "", fmt.Errorf("ncp sm: invalid secret id %q (letters and digits only)", s)
+		}
+
+		return s, nil
+	}
+
+	if !secretNamePattern.MatchString(s) {
+
+		return "", fmt.Errorf("ncp sm: invalid secret name %q (3-15 characters, starts with a letter, letters, digits, - and _)", s)
+	}
+
+	names, err := p.names.Get(ctx, namesKey, p.listNames)
+	if err != nil {
+
+		return "", err
+	}
+
+	id, ok := names[s]
+	switch {
+	case !ok:
+		return "", fmt.Errorf("ncp sm: no secret named %q at this endpoint (names are case-sensitive; a secret is only visible at the endpoint that matches its KMS key isolation type)", s)
+	case id == "":
+		return "", fmt.Errorf("ncp sm: more than one secret is named %q; use the secret id", s)
+	}
+
+	return id, nil
+}
+
+type listResponse struct {
+	Code string `json:"code"`
+	Data struct {
+		TotalPageNo int `json:"totalPageNo"`
+		SecretList  []struct {
+			SecretID   string `json:"secretId"`
+			SecretName string `json:"secretName"`
+		} `json:"secretList"`
+	} `json:"data"`
+}
+
+// listNames 목록(GET /api/v1/secrets?pageNo=N)을 끝까지 읽어 이름 -> ID 맵을 만든다. 목록 API 는 이름으로
+// 거르는 조건이 없어서 전체를 읽는다. 결과는 TTL 동안 캐시하므로 새로 만든 시크릿은 TTL 뒤에 보인다.
+func (p *Provider) listNames(ctx context.Context) (map[string]string, error) {
+
+	key, err := p.keys.Key(ctx)
+	if err != nil {
+
+		return nil, fmt.Errorf("ncp sm: %w", err)
+	}
+
+	names := map[string]string{}
+	for page := 1; ; page++ {
+		if page > MaxListPages {
+
+			return nil, fmt.Errorf("ncp sm: more than %d pages of secrets; refer to secrets by id", MaxListPages)
+		}
+
+		var out listResponse
+		q := url.Values{"pageNo": {strconv.Itoa(page)}}
+		if err := p.getJSON(ctx, key, "", "/api/v1/secrets", q, &out); err != nil {
+
+			return nil, err
+		}
+		if out.Code != "SUCCESS" {
+
+			return nil, fmt.Errorf("ncp sm: list secrets: unexpected response code %q", out.Code)
+		}
+
+		for _, s := range out.Data.SecretList {
+			if _, dup := names[s.SecretName]; dup {
+
+				names[s.SecretName] = ""
+				continue
+			}
+			names[s.SecretName] = s.SecretID
+		}
+
+		if page >= out.Data.TotalPageNo || len(out.Data.SecretList) == 0 {
+
+			return names, nil
+		}
+	}
 }
 
 type detailResponse struct {
@@ -262,7 +370,7 @@ func (p *Provider) fetch(ctx context.Context, id string) (secretEntry, error) {
 	}
 
 	var detail detailResponse
-	if err := p.getJSON(ctx, key, id, "", &detail); err != nil {
+	if err := p.getJSON(ctx, key, id, secretPath(id), nil, &detail); err != nil {
 
 		return secretEntry{}, err
 	}
@@ -282,7 +390,7 @@ func (p *Provider) fetch(ctx context.Context, id string) (secretEntry, error) {
 	}
 
 	var values valuesResponse
-	if err := p.getJSON(ctx, key, id, "/values", &values); err != nil {
+	if err := p.getJSON(ctx, key, id, secretPath(id)+"/values", nil, &values); err != nil {
 
 		return secretEntry{}, err
 	}
@@ -302,12 +410,18 @@ func (p *Provider) fetch(ctx context.Context, id string) (secretEntry, error) {
 	return secretEntry{chain: chain, version: time.UnixMilli(changed).UTC().Format(versionLayout)}, nil
 }
 
-// getJSON /api/v1/secrets/{id}{suffix} 를 서명해 GET 하고 200 응답을 out 에 푼다. 값 응답 본문에는 평문
-// 시크릿이 들어 있으므로, 어떤 에러 메시지에도 본문을 넣지 않는다.
-func (p *Provider) getJSON(ctx context.Context, key signer.Key, id, suffix string, out any) error {
+func secretPath(id string) string {
+	return "/api/v1/secrets/" + url.PathEscape(id)
+}
+
+// getJSON 엔드포인트 경로 뒤의 path(와 query)를 서명해 GET 하고 200 응답을 out 에 푼다. id 는 에러에 쓸
+// 시크릿 ID 다(목록 조회면 빈 값). 값 응답 본문에는 평문 시크릿이 들어 있으므로, 어떤 에러 메시지에도
+// 본문을 넣지 않는다.
+func (p *Provider) getJSON(ctx context.Context, key signer.Key, id, path string, query url.Values, out any) error {
 
 	u := *p.endpoint
-	u.Path = p.endpoint.Path + "/api/v1/secrets/" + url.PathEscape(id) + suffix
+	u.Path = p.endpoint.Path + path
+	u.RawQuery = query.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -320,7 +434,7 @@ func (p *Provider) getJSON(ctx context.Context, key signer.Key, id, suffix strin
 	resp, err := p.http.Do(req)
 	if err != nil {
 
-		return fmt.Errorf("ncp sm: get secret %q: %w", id, err)
+		return fmt.Errorf("ncp sm: GET %s: %w", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -340,24 +454,29 @@ func (p *Provider) getJSON(ctx context.Context, key signer.Key, id, suffix strin
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 
-		return fmt.Errorf("ncp sm: read response for %q: %w", id, err)
+		return fmt.Errorf("ncp sm: read response for GET %s: %w", path, err)
 	}
 	if len(body) > MaxResponseBytes {
 
-		return fmt.Errorf("ncp sm: response for %q exceeds %d bytes", id, MaxResponseBytes)
+		return fmt.Errorf("ncp sm: response for GET %s exceeds %d bytes", path, MaxResponseBytes)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 
-		return fmt.Errorf("ncp sm: secret %q: response is not the expected JSON", id)
+		return fmt.Errorf("ncp sm: GET %s: response is not the expected JSON", path)
 	}
 
 	return nil
 }
 
+// ExtractJSONKey 패키지 함수 ExtractJSONKey 와 같다.
+func (p *Provider) ExtractJSONKey(value []byte, jsonKey string) ([]byte, error) {
+	return ExtractJSONKey(value, jsonKey)
+}
+
 // ExtractJSONKey NCP 시크릿 값은 평평한 JSON key-value 다(키와 값 모두 문자열). 그래서 jsonKey 를 먼저
 // 최상위 키 이름 그대로 찾는다. "db.password" 같은 키도 꺼낼 수 있어야 하기 때문이다. 없으면 다른 provider
 // 와 같은 점(.) 경로 규칙으로 찾는다.
-func (p *Provider) ExtractJSONKey(value []byte, jsonKey string) ([]byte, error) {
+func ExtractJSONKey(value []byte, jsonKey string) ([]byte, error) {
 	if strings.TrimSpace(jsonKey) == "" {
 
 		return nil, errors.New("jsonKey required")
