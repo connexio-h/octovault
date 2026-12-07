@@ -68,3 +68,49 @@ Usage: include "octovault.intEnvFrom" (list .Values.controller.env "MAX_WORKERS"
 {{- include "octovault.intEnv" (index . 2) -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+octovault.ncp renders .Values.controller.ncp as YAML when NCP is enabled, and nothing otherwise, so callers can
+use (include "octovault.ncp" .) | fromYaml with "with". A missing ncp block (helm upgrade --reuse-values from a
+release that predates it) counts as disabled. Settings that cannot work fail rendering here instead of making the
+controller exit at startup.
+*/}}
+{{- define "octovault.ncp" -}}
+{{- $ncp := .Values.controller.ncp | default dict -}}
+{{- if $ncp.enabled -}}
+{{- $creds := $ncp.credentials | default dict -}}
+{{- $sources := 0 -}}
+{{- if $creds.existingSecret }}{{ $sources = add1 $sources }}{{ end -}}
+{{- if $ncp.podIdentity }}{{ $sources = add1 $sources }}{{ end -}}
+{{- if $ncp.useServerRole }}{{ $sources = add1 $sources }}{{ end -}}
+{{- if ne $sources 1 -}}
+{{- fail "controller.ncp.enabled needs exactly one credential source: credentials.existingSecret, podIdentity or useServerRole" -}}
+{{- end -}}
+{{- toYaml $ncp -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+octovault.ncpKeySecret the Secret holding the NCP static keys, or nothing.
+*/}}
+{{- define "octovault.ncpKeySecret" -}}
+{{- with (include "octovault.ncp" .) | fromYaml -}}
+{{- with .credentials }}{{ .existingSecret | default "" }}{{ end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+octovault.ncpPodIdentity "true" when the pod should get the nks.ncloud.com/pod-identity label, or nothing.
+NKS limits namespace + ServiceAccount name to 38 characters; a longer pair would never get credentials.
+*/}}
+{{- define "octovault.ncpPodIdentity" -}}
+{{- with (include "octovault.ncp" .) | fromYaml -}}
+{{- if .podIdentity -}}
+{{- $sa := default (include "octovault.fullname" $) $.Values.serviceAccount.name -}}
+{{- if gt (add (len $.Release.Namespace) (len $sa)) 38 -}}
+{{- fail (printf "controller.ncp.podIdentity: namespace %q + ServiceAccount %q is longer than the 38 characters NKS Pod Identity allows; set a shorter serviceAccount.name (e.g. octovault)" $.Release.Namespace $sa) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end }}
