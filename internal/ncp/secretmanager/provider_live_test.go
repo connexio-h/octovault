@@ -4,6 +4,7 @@ package ncpsm
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -61,4 +62,47 @@ func TestLive_GetSecret(t *testing.T) {
 		require.NoError(t, err)
 		t.Logf("jsonKey=%q value length=%d", k, len(out))
 	}
+}
+
+// TestLive_KREndpoints 한국 리전의 두 엔드포인트(kr, kr-global)를 실제로 호출한다. 기본 빌드에서는 빠진다.
+//
+//	NCLOUD_ACCESS_KEY_ID=... NCLOUD_SECRET_KEY=... NCP_LIVE_SECRET_ID=<secretId> \
+//	  go test -tags ncp_live -run TestLive_KREndpoints -v ./internal/ncp/secretmanager/
+//
+// 엔드포인트마다 목록 API(서명, 경로, 응답 형태)가 통과하는지 확인하고, NCP_LIVE_SECRET_ID 를 그 엔드포인트에서
+// 읽어 본다. 시크릿은 KMS 키 격리 유형에 맞는 엔드포인트에서만 보이므로, 한쪽에서는 읽히고 다른 쪽에서는
+// 오류 코드만 기록된다. 값은 출력하지 않는다.
+func TestLive_KREndpoints(t *testing.T) {
+
+	id := os.Getenv("NCP_LIVE_SECRET_ID")
+	if id == "" {
+
+		t.Skip("NCP_LIVE_SECRET_ID not set")
+	}
+
+	creds, err := credentials.New(credentials.Config{})
+	require.NoError(t, err)
+
+	r, err := NewRouter(RouterConfig{Default: EndpointKR, Allowed: []string{EndpointKRGlobal}}, creds)
+	require.NoError(t, err)
+
+	readable := 0
+	for _, name := range []string{EndpointKR, EndpointKRGlobal} {
+		names, err := r.providers[name].listNames(context.Background())
+		require.NoError(t, err, "list secrets at %s", name)
+		t.Logf("endpoint=%s url=%s list ok: %d named secrets", name, endpointURLs[name], len(names))
+
+		_, meta, err := r.GetSecret(context.Background(), SecretRef{Endpoint: name, Secret: id})
+		var apiErr *APIError
+		switch {
+		case err == nil:
+			readable++
+			t.Logf("endpoint=%s secret readable (version=%s)", name, meta.VersionID)
+		case errors.As(err, &apiErr):
+			t.Logf("endpoint=%s secret not readable: HTTP %d errorCode=%s (expected at the endpoint that does not match the key isolation type)", name, apiErr.HTTPStatus, apiErr.Code)
+		default:
+			t.Fatalf("endpoint=%s: %v", name, err)
+		}
+	}
+	require.Equal(t, 1, readable, "the secret should be readable at exactly one KR endpoint")
 }

@@ -473,7 +473,7 @@ A secret is only visible at the endpoint that matches its KMS key isolation type
 | Name | URL | Secrets | Verified |
 |---|---|---|---|
 | `kr` | `https://ocapi-kr.ncloud.com/secretmanager` | Korea, region-isolated key (default for new secrets) | yes |
-| `kr-global` | `https://secretmanager.apigw.ntruss.com` | Korea, global key | no (from the API docs) |
+| `kr-global` | `https://secretmanager.apigw.ntruss.com` | Korea, global key | signature and list API only (no global-key secret to read) |
 | `jp` | `https://ocapi-jp.ncloud.com/secretmanager` | Japan (region-isolated keys only) | no (from the API docs) |
 
 `values.yaml` can only pick one of these names, never a URL. The request signature does not cover the host, so
@@ -512,7 +512,7 @@ If the old key is deleted before the controller picks up the new one, NCP items 
 |---|---|
 | `NcpNotConfigured` | The controller runs without NCP (`NCP_SM_ENABLED` is not `true`). |
 | `NcpEndpointNotAllowed` | The item's `ncpEndpoint` is not in `NCP_SM_ALLOWED_ENDPOINTS`. |
-| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, endpoint mismatch, authentication). |
+| `NcpSecretFetchFailed` | NCP returned an error, or the name was not found. The message carries the NCP error code and a hint (permission, endpoint mismatch, authentication, a disabled secret or one scheduled for deletion). |
 | `NcpSecretJSONKeyError` | `jsonKey` was not found in the value. |
 | `InvalidData` | Missing `name`, an unknown `stage` or `ncpEndpoint`, or an NCP-only field on another type. |
 
