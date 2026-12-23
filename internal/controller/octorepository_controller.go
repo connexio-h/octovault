@@ -206,6 +206,12 @@ func (r *OctoRepositoryReconciler) checkAccess(ctx context.Context, o *octovault
 		})
 	}
 
+	// 검증이 끝나기 전에 취소됐다(종료 중). GitHub 의 판정이 아니므로 실패로 기록하지 않는다(settle 이 상태를 되돌린다).
+	if errors.Is(err, context.Canceled) {
+
+		return access, err
+	}
+
 	// 분류되지 않은 실패(검증 요청을 만들지 못함). 다시 물어도 결과가 같다.
 	return access, permanentFailure(octovaultv1alpha1.ReasonAccessCheckFailed, err.Error())
 }

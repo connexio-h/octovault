@@ -273,7 +273,7 @@ func (c *Credentials) expiringKey(ctx context.Context) (signer.Key, error) {
 // refresh singleflight 로 한 번에 하나만 돈다. lock 은 결과를 저장할 때만 잡는다.
 func (c *Credentials) refresh() (any, error) {
 
-	v, err := c.provider.Retrieve()
+	v, err := c.retrieve()
 	now := c.now()
 	if err != nil {
 
@@ -306,6 +306,20 @@ func (c *Credentials) refresh() (any, error) {
 	c.failures, c.lastErr = 0, nil
 
 	return c.key(), nil
+}
+
+// retrieve 출처에서 키를 받는다. provider(SDK)에서 난 panic 은 에러로 바꾼다. refresh 는 singleflight 가 따로 띄운
+// 고루틴에서 돌아, 여기서 막지 않으면 호출자(ttlcache, controller-runtime)의 recover 에 닿지 않고 프로세스가 죽는다.
+func (c *Credentials) retrieve() (v sdkcred.Value, err error) {
+
+	defer func() {
+		if r := recover(); r != nil {
+
+			err = apierr.New("the credential provider panicked", fmt.Errorf("panic: %v", r))
+		}
+	}()
+
+	return c.provider.Retrieve()
 }
 
 // retrieveFailure 임시 키를 받지 못한 실패에 출처를 붙인다. 출처가 원인으로 분류한 실패(podIdentityProvider)는 그

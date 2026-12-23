@@ -76,3 +76,30 @@ func TestOctoVault_TemporaryFailureIsReadyUnknown(t *testing.T) {
 	assert.Equal(t, octovaultv1alpha1.OVPhaseFailed, got.Status.Phase)
 	assert.Equal(t, got.Generation, got.Status.ObservedGeneration)
 }
+
+// 접근 검증이 취소로 끝난 것(종료 중)은 GitHub 의 판정이 아니다. 접근 실패로 기록하지 않고 상태를 읽었을 때 그대로 둔다.
+func TestOctoRepository_CanceledCheckKeepsTheStatus(t *testing.T) {
+
+	ctx := context.Background()
+	fx := newFixture(t)
+	key := client.ObjectKeyFromObject(fx.orepo)
+	reconcileOnce := func() octovaultv1alpha1.OctoRepositoryStatus {
+
+		_, err := fx.repo.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		if err != nil {
+
+			require.ErrorIs(t, err, context.Canceled)
+		}
+
+		var got octovaultv1alpha1.OctoRepository
+		require.NoError(t, fx.cl.Get(ctx, key, &got))
+
+		return got.Status
+	}
+
+	synced := reconcileOnce()
+	require.Equal(t, octovaultv1alpha1.OctoRepoPhaseSynced, synced.Phase)
+
+	fx.repo.Checker = failingChecker{err: context.Canceled}
+	assert.Equal(t, synced, reconcileOnce())
+}

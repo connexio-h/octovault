@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -218,4 +219,84 @@ func TestDeletedTargetsAreRestoredByWatch(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return apierrors.IsNotFound(direct.Get(ctx, secKey, &corev1.Secret{}))
 	}, 20*time.Second, 100*time.Millisecond, "a reappearing owned Secret must be deleted through the metadata cache")
+}
+
+// 놓아준 대상과 이름이 겹쳐 TargetNotOwned 로 기다리는 OctoVault 는, 사용자가 그 대상을 지우면 poll 주기(여기선 60m)를
+// 기다리지 않고 자기 대상을 만든다. 대상을 지우는 것은 README 가 안내하는 해결 방법이고, 놓아준 대상에는 어느 OctoVault 의
+// 것인지 가리키는 표시가 없으므로 이름(spec.targetName)으로 깨워야 한다.
+func TestDeletingAReleasedTargetWakesTheOctoVaultWaitingForItsName(t *testing.T) {
+
+	direct := envtestClient(t)
+	ns := testNamespace(t, direct)
+	mgr := testManager(t, ns)
+
+	targetMetadata, err := newTargetMetadataCache(mgr)
+	require.NoError(t, err)
+
+	require.NoError(t, controller.Setup(mgr, controller.Deps{
+		Git: &mapFetcher{files: map[string][]byte{
+			"cm.yaml": []byte("metadata:\n  type: ConfigMap\nspec:\n  data:\n    - key: a\n      value: b\n"),
+		}},
+		Checker:        &countingChecker{},
+		TargetMetadata: targetMetadata,
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	require.NoError(t, direct.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cred", Namespace: ns,
+			Labels: map[string]string{controller.LabelRepo: controller.LabelRepoTrue},
+		},
+		Data: map[string][]byte{"password": []byte("tok")},
+	}))
+	require.NoError(t, direct.Create(ctx, &octovaultv1alpha1.OctoRepository{
+		ObjectMeta: metav1.ObjectMeta{Name: ns},
+		Spec: octovaultv1alpha1.OctoRepositorySpec{
+			Organization:   "github.com/" + ns,
+			CredentialsRef: octovaultv1alpha1.NamespacedObjectRef{Name: "cred", Namespace: ns},
+		},
+	}))
+
+	// 지워진 OctoVault 가 놓아준 대상.
+	released := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: "shared", Namespace: ns,
+		Labels: map[string]string{controller.LabelManagedBy: controller.ManagedByValue},
+		Annotations: map[string]string{
+			controller.AnnoOVRetainedBy: ns + "/gone", controller.AnnoOVRetainedFromUID: "gone-uid",
+		},
+	}}
+	require.NoError(t, direct.Create(ctx, released))
+
+	go func() { _ = mgr.Start(ctx) }()
+
+	ov := &octovaultv1alpha1.OctoVault{
+		ObjectMeta: metav1.ObjectMeta{Name: "waiting", Namespace: ns},
+		Spec: octovaultv1alpha1.OctoVaultSpec{
+			OctoRepositoryRef: octovaultv1alpha1.LocalObjectRef{Name: ns},
+			Repository:        "test-repo",
+			Path:              "cm.yaml",
+			TargetName:        "shared",
+			PollInterval:      "60m",
+		},
+	}
+	require.NoError(t, direct.Create(ctx, ov))
+	require.Eventually(t, func() bool {
+		var got octovaultv1alpha1.OctoVault
+		if direct.Get(ctx, client.ObjectKeyFromObject(ov), &got) != nil {
+
+			return false
+		}
+		ready := meta.FindStatusCondition(got.Status.Conditions, controller.CondReady)
+
+		return ready != nil && ready.Reason == octovaultv1alpha1.ReasonTargetNotOwned
+	}, 20*time.Second, 100*time.Millisecond, "the released target must block the OctoVault first")
+
+	require.NoError(t, direct.Delete(ctx, released))
+	require.Eventually(t, func() bool {
+		var cm corev1.ConfigMap
+
+		return direct.Get(ctx, client.ObjectKeyFromObject(released), &cm) == nil && cm.Data["a"] == "b"
+	}, 20*time.Second, 100*time.Millisecond, "the waiting OctoVault must create its target without waiting for the poll")
 }

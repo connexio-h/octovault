@@ -135,7 +135,13 @@ func adoptRequested(obj metav1.Object) bool {
 // 전할 곳을 고르는 데만 쓴다. 가져가도 되는지는 reconcile 에서 claimTarget 이 판단한다.
 func mayClaim(obj metav1.Object, ov *octovaultv1alpha1.OctoVault) bool {
 
-	return ov.Namespace == obj.GetNamespace() && ov.Spec.TargetName == obj.GetName() && adoptRequested(obj)
+	return targetsName(obj, ov) && adoptRequested(obj)
+}
+
+// targetsName ov 의 대상(spec.targetName)이 obj 와 같은 이름인지. 대상은 언제나 OctoVault 와 같은 네임스페이스에 있다.
+func targetsName(obj metav1.Object, ov *octovaultv1alpha1.OctoVault) bool {
+
+	return ov.Namespace == obj.GetNamespace() && ov.Spec.TargetName == obj.GetName()
 }
 
 // octoVaultExists 네임스페이스에 이 UID 의 OctoVault 가 있는지. 대상은 OctoVault 와 같은 네임스페이스에 있다.
@@ -297,6 +303,29 @@ func setAnnotations(obj metav1.Object, kv map[string]string) bool {
 // 모든 변경에 깨어나 GitHub 요청을 쓰지만, reconcile 은 그 대상을 가져가지 않는다(claimTarget). ownedBy 는 owner-uid 가
 // 지워진 자기 대상(status.targetUID)과 이전 버전의 ownerReference 도 소유로 보므로, 그 대상의 변경은 계속 전한다.
 func (r *OctoVaultReconciler) mapTargetToOctoVault(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !adoptRequested(obj) {
+
+		return r.octoVaultsForTarget(ctx, obj, nil)
+	}
+
+	return r.octoVaultsForTarget(ctx, obj, mayClaim)
+}
+
+// mapDeletedTargetToOctoVault 지워진 대상을 그것을 관리하던 OctoVault 와, 같은 이름을 대상으로 삼는(targetsName) 모든
+// OctoVault 의 reconcile 요청으로 바꾼다.
+//
+// 이름이 비었으므로 그 이름을 기다리던 OctoVault(TargetNotOwned)가 이제 대상을 만들 수 있다. 지워진 대상을 다른
+// OctoVault 가 가졌거나 아무도 갖지 않았어도(놓아준 대상) 마찬가지다. 살아 있는 대상의 변경은 이렇게 넓게 전하지
+// 않는다(mapTargetToOctoVault). 삭제는 객체마다 한 번뿐이라 되풀이해 깨우지 않는다.
+func (r *OctoVaultReconciler) mapDeletedTargetToOctoVault(ctx context.Context, obj client.Object) []reconcile.Request {
+
+	return r.octoVaultsForTarget(ctx, obj, targetsName)
+}
+
+// octoVaultsForTarget obj 를 관리하는 OctoVault 와, waiting 이 고른 OctoVault 의 reconcile 요청. waiting 이 nil 이면
+// 관리하는 OctoVault 만 찾는다.
+func (r *OctoVaultReconciler) octoVaultsForTarget(ctx context.Context, obj client.Object,
+	waiting func(metav1.Object, *octovaultv1alpha1.OctoVault) bool) []reconcile.Request {
 
 	ns, nameKey := obj.GetLabels()[LabelOVOwnerNS], obj.GetLabels()[LabelOVOwnerName]
 	if ns == "" || nameKey == "" {
@@ -312,7 +341,7 @@ func (r *OctoVaultReconciler) mapTargetToOctoVault(ctx context.Context, obj clie
 		nameKey = ""
 	}
 
-	if nameKey == "" && !adoptRequested(obj) {
+	if nameKey == "" && waiting == nil {
 
 		return nil
 	}
@@ -331,7 +360,7 @@ func (r *OctoVaultReconciler) mapTargetToOctoVault(ctx context.Context, obj clie
 
 		ov := &list.Items[i]
 		owner := nameKey != "" && labelSafe(ov.Name) == nameKey && ownedBy(obj, ov)
-		if !owner && !mayClaim(obj, ov) {
+		if !owner && (waiting == nil || !waiting(obj, ov)) {
 
 			continue
 		}
