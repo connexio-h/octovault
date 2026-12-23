@@ -2,7 +2,7 @@ module github.com/octovault/octovault
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/NaverCloudPlatform/ncloud-sdk-go-v2 v1.6.32

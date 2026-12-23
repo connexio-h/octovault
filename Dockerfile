@@ -6,7 +6,7 @@
 # Base images are pinned by digest so a rebuild of the same commit uses the same bytes. The golang tag must
 # equal the toolchain line of go.mod, which CI and local builds use; TestDockerfileGoMatchesToolchain (test/ci)
 # fails when they differ, so a Go bump changes the toolchain line and this tag and digest in one PR.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 ARG TARGETOS
 ARG TARGETARCH
 # VERSION is stamped into the binary and logged at startup (the release tag in CI).
