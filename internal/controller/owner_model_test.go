@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // 대상 소유는 ownerReference 가 아니라 owner-uid 어노테이션으로 표시한다(target_ownership.go).
@@ -602,4 +603,38 @@ func TestReleaseTarget_UsesOwnedBy(t *testing.T) {
 		assert.False(t, releaseTarget(obj, ov), name)
 		assert.NotContains(t, obj.Annotations, AnnoOVRetainedBy, name)
 	}
+}
+
+// 대상이 지워지면 이름이 비므로, 소유자와 함께 그 이름을 대상으로 삼는 OctoVault 를 모두 깨운다. 살아 있는 대상의 변경은
+// 소유자에게만 전한다.
+func TestMapDeletedTargetToOctoVault_WakesEveryOctoVaultWaitingForTheName(t *testing.T) {
+
+	ov := func(ns, name, target string) *octovaultv1alpha1.OctoVault {
+		return &octovaultv1alpha1.OctoVault{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID(ns + "-" + name)},
+			Spec:       octovaultv1alpha1.OctoVaultSpec{TargetName: target}}
+	}
+	rec := &OctoVaultReconciler{Client: newFakeClient(t, ov("ns", "owner", "renamed"), ov("ns", "waiting", "t"),
+		ov("ns", "unrelated", "u"), ov("other-ns", "elsewhere", "t"))}
+	ctx := context.Background()
+	names := func(reqs []reconcile.Request) []string {
+		out := make([]string, 0, len(reqs))
+		for _, r := range reqs {
+			out = append(out, r.Name)
+		}
+		slices.Sort(out)
+
+		return out
+	}
+
+	released := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns",
+		Annotations: map[string]string{AnnoOVRetainedFromUID: "gone-uid"}}}
+	assert.Empty(t, rec.mapTargetToOctoVault(ctx, released), "a change to a released target wakes nobody")
+	assert.Equal(t, []string{"waiting"}, names(rec.mapDeletedTargetToOctoVault(ctx, released)))
+
+	owned := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "t", Namespace: "ns",
+		Labels:      map[string]string{LabelOVOwnerNS: "ns", LabelOVOwnerName: "owner"},
+		Annotations: map[string]string{AnnoOVOwnerUID: "ns-owner"}}}
+	assert.Equal(t, []string{"owner"}, names(rec.mapTargetToOctoVault(ctx, owned)))
+	assert.Equal(t, []string{"owner", "waiting"}, names(rec.mapDeletedTargetToOctoVault(ctx, owned)))
 }

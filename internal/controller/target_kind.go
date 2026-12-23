@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"strings"
 
 	octovaultv1alpha1 "github.com/octovault/octovault/api/v1alpha1"
@@ -26,9 +25,8 @@ type targetKind interface {
 	// newList 빈 대상 목록.
 	newList() client.ObjectList
 
-	// resolve values.yaml 항목 하나의 값. 외부 소스면 status.externalRefs 항목도 돌려준다.
-	resolve(ctx context.Context, r *OctoVaultReconciler, key string,
-		it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *syncFailure)
+	// acceptsExternal 외부 시크릿 소스의 값을 담을 수 있는지(resolveItem).
+	acceptsExternal() bool
 
 	// build 새로 만들 대상.
 	build(meta metav1.ObjectMeta, data map[string][]byte) client.Object
@@ -86,11 +84,8 @@ func (configMapKind) newObject() client.Object { return &corev1.ConfigMap{} }
 
 func (configMapKind) newList() client.ObjectList { return &corev1.ConfigMapList{} }
 
-func (configMapKind) resolve(ctx context.Context, r *OctoVaultReconciler, key string,
-	it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *syncFailure) {
-
-	return r.resolveItem(ctx, key, it, false)
-}
+// acceptsExternal ConfigMap 은 평문으로 저장되고 누구나 읽기 쉬우므로 외부 시크릿을 담지 않는다.
+func (configMapKind) acceptsExternal() bool { return false }
 
 func (configMapKind) build(meta metav1.ObjectMeta, data map[string][]byte) client.Object {
 
@@ -128,11 +123,7 @@ func (secretKind) newObject() client.Object { return &corev1.Secret{} }
 
 func (secretKind) newList() client.ObjectList { return &corev1.SecretList{} }
 
-func (secretKind) resolve(ctx context.Context, r *OctoVaultReconciler, key string,
-	it valuesItem) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *syncFailure) {
-
-	return r.resolveItem(ctx, key, it, true)
-}
+func (secretKind) acceptsExternal() bool { return true }
 
 func (secretKind) build(meta metav1.ObjectMeta, data map[string][]byte) client.Object {
 

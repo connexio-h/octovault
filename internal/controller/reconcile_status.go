@@ -73,7 +73,7 @@ func (statusRules[S, P]) failed(prev S, generation int64, f *syncFailure) S {
 // 수동 요청(requestedAt)을 처리했다는 기록(lastHandledReconcileAt)은 여기서, 결과와 함께 남긴다(Flux 와 같은 규칙:
 // 회차가 끝날 때 그 회차의 결과와 같은 쓰기로 남긴다). 회차를 시작할 때 남기면, 결과 없이 곧 다시 시도하는
 // 회차(토큰 차례 기다림, 허용한 대상 conflict, 취소)도 요청을 처리했다고 알린다. 그러면 값이 같아지기를 기다리는
-// 스크립트가 아직 이전 결과를 보여 주는 Ready 를 읽는다. 그런 회차는 settle 이 outcome 을 부르지 않으므로 요청은
+// 스크립트가 아직 이전 결과를 보여 주는 Ready 를 읽는다. 그런 회차는 settle 이 record 를 부르지 않으므로 요청은
 // 결과를 남기는 다음 회차가 처리한다.
 func (k statusRules[S, P]) pass(obj client.Object, status P, read S) passOutcome {
 	return passOutcome{

@@ -167,14 +167,33 @@ func (r *OctoVaultReconciler) setupWithManager(mgr ctrl.Manager) error {
 
 		meta := newMetadata(kind)
 		b = b.WatchesRawSource(source.Kind(r.TargetMetadata, meta,
-			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context,
-				obj *metav1.PartialObjectMetadata) []reconcile.Request {
-				return r.mapTargetToOctoVault(ctx, obj)
-			}),
+			r.targetEventHandler(),
 			targetEventFilter[*metav1.PartialObjectMetadata](&r.ownWrites)))
 	}
 
 	return b.Complete(r)
+}
+
+// targetEventHandler 대상 이벤트를 OctoVault 의 reconcile 요청으로 바꾼다. 삭제만 따로 다룬다. 이름이 비면 그 이름을
+// 기다리던 OctoVault 도 깨워야 한다(mapDeletedTargetToOctoVault).
+func (r *OctoVaultReconciler) targetEventHandler() handler.TypedEventHandler[*metav1.PartialObjectMetadata,
+	reconcile.Request] {
+
+	enqueue := func(mapFn func(context.Context, client.Object) []reconcile.Request) handler.TypedEventHandler[
+		*metav1.PartialObjectMetadata, reconcile.Request] {
+		return handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context,
+			obj *metav1.PartialObjectMetadata) []reconcile.Request {
+			return mapFn(ctx, obj)
+		})
+	}
+	changed, deleted := enqueue(r.mapTargetToOctoVault), enqueue(r.mapDeletedTargetToOctoVault)
+
+	return handler.TypedFuncs[*metav1.PartialObjectMetadata, reconcile.Request]{
+		CreateFunc:  changed.Create,
+		UpdateFunc:  changed.Update,
+		GenericFunc: changed.Generic,
+		DeleteFunc:  deleted.Delete,
+	}
 }
 
 // octoVaultsOf orepo 를 쓰는 OctoVault 들. 목록은 캐시에서 읽으므로 거의 실패하지 않지만, 실패하면 이 변경은 각

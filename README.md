@@ -5,8 +5,9 @@
 OctoVault is a Kubernetes operator that pulls config/secrets from **GitHub** (per repo + path, on an optional **git ref**) and materializes them as native **ConfigMaps** or **Secrets**.  
 It also supports external secret sources referenced from your Git-backed `values.yaml`:
 - **Key Value** pairs
-- **AWS Secrets Manager** (JSON key extraction, stage-aware, cached)
+- **AWS Secrets Manager** (current version, JSON key extraction, cached)
 - **AWS Systems Manager Parameter Store** (String/SecureString/StringList, JSON key extraction, cached)
+- **NCP Secret Manager** (active/previous/pending stage, JSON key extraction, cached)
 
 - **CRDs**
     - `OctoRepository` **(cluster-scoped)** — stores GitHub owner/organization and a reference to a namespaced credentials `Secret`. Any namespace can reuse it.
@@ -1013,7 +1014,9 @@ for an organization that enforces SAML SSO the message says to authorize the tok
   If the release fails, the `OctoVault` reports `StaleTargetCleanupFailed` and retries.
   Deleting an `OctoVault` leaves its targets behind (with `octovault.it/retained-from: <ns>/<name>`); to have a
   recreated `OctoVault` (e.g. after a Helm/Argo reinstall) manage them again, add that annotation to each
-  target, or delete the targets. Targets are never adopted by name alone: otherwise anyone allowed to create an
+  target, or delete the targets (an `OctoVault` waiting for the name of a deleted target labelled
+  `app.kubernetes.io/managed-by: octovault` creates its own within a moment; for any other object, at its next
+  poll). Targets are never adopted by name alone: otherwise anyone allowed to create an
   `OctoVault` could overwrite a retained `Secret` they cannot edit. The annotation is consumed on adoption, and
   it cannot be set through `values.yaml`. `adopt: "true"` does not name an `OctoVault`: any `OctoVault` in the
   same namespace whose `targetName` matches can take the target, so only add it once the intended `OctoVault`

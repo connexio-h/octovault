@@ -792,3 +792,29 @@ func TestStaticKeys_InvalidateIsIdempotentPerKey(t *testing.T) {
 	require.False(t, env.Invalidate(ke))
 	require.False(t, env.Invalidate(ke))
 }
+
+type panickingProvider struct{ calls atomic.Int32 }
+
+func (p *panickingProvider) Name() string { return "panicking" }
+
+func (p *panickingProvider) Retrieve() (sdkcred.Value, error) {
+
+	p.calls.Add(1)
+	panic("sdk bug")
+}
+
+// 임시 키는 따로 띄운 고루틴(singleflight.DoChan)에서 받는다. 거기서 난 panic 은 아무도 recover 하지 못해 프로세스를
+// 죽이므로, 키를 받지 못한 실패로 바꾼다. 다른 실패처럼 backoff 동안 다시 부르지 않는다.
+func TestExpiringKey_ProviderPanicIsAFailure(t *testing.T) {
+
+	p := &panickingProvider{}
+	c := newCredentials(SourceServerRole, p)
+
+	for range 2 {
+		_, err := c.Key(context.Background())
+		require.ErrorContains(t, err, "ncp credentials (ServerRole): the credential provider panicked")
+		require.False(t, apierr.IsTemporary(err))
+		require.Contains(t, apierr.Detail(err), "sdk bug")
+	}
+	require.EqualValues(t, 1, p.calls.Load())
+}
