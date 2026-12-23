@@ -260,7 +260,7 @@ func TestResolveConfigMapItem(t *testing.T) {
 		{name: "aws", it: valuesItem{Type: "AwsSecretManager", Name: "x"}, wantReason: "UnsupportedDataType"},
 	}
 	for _, tc := range cases {
-		v, ref, f := configMapKind{}.resolve(context.Background(), &OctoVaultReconciler{}, "K", tc.it)
+		v, ref, f := (&OctoVaultReconciler{}).resolveItem(context.Background(), "K", tc.it, configMapKind{}.acceptsExternal())
 		assert.Nil(t, ref, tc.name)
 		if tc.wantReason != "" {
 

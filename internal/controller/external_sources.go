@@ -78,8 +78,7 @@ func isTextType(typ string) bool {
 // resolveItem 대상 항목 하나의 값을 정한다. Text 는 values.yaml 의 값을 그대로 쓰고, 외부 소스 타입은
 // resolveExternal 로 가져온다. 외부 소스가 아니면 ref 는 nil 이다.
 //
-// external 은 대상 종류가 외부 소스를 받는지다(Secret 만). ConfigMap 은 평문으로 저장되고 누구나 읽기 쉬우므로
-// 외부 시크릿 소스를 받지 않는다. 예전에는 type 을 보지 않아 외부 소스 항목이 빈 값으로 조용히 써졌다.
+// external 은 대상 종류가 외부 소스를 받는지다(targetKind.acceptsExternal, Secret 만). 예전에는 type 을 보지 않아 외부 소스 항목이 빈 값으로 조용히 써졌다.
 func (r *OctoVaultReconciler) resolveItem(ctx context.Context, key string, it valuesItem,
 	external bool) ([]byte, *octovaultv1alpha1.ExternalRefStatus, *syncFailure) {
 
